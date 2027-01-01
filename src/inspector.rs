@@ -1,5 +1,7 @@
 //! Chronological projections and scoped, distinct-record measurements.
+mod codex_events;
 mod harness;
+mod summary;
 use crate::{
     Evidence, Item, Kind, Measurement, Source, baseline,
     catalog::{self, Provider, Session},
@@ -43,6 +45,10 @@ pub struct Card {
     pub child_id: Option<String>,
     pub spawn: bool,
     pub usage: Option<Usage>,
+    pub context_window: Option<u64>,
+    pub status: Option<String>,
+    pub ended: Option<String>,
+    pub tool_references: Vec<String>,
     #[serde(skip)]
     detail: Option<String>,
     #[serde(skip)]
@@ -78,6 +84,10 @@ pub struct Page<'a> {
     pub total: usize,
     pub known_text_tokens: Option<u64>,
     pub unknown_text_items: usize,
+    pub spend: summary::Spend,
+    pub turn_summaries: Vec<summary::TurnSummary>,
+    pub capabilities: summary::Capabilities,
+    pub composition: Vec<summary::Composition>,
     pub next: Option<usize>,
 }
 #[derive(Debug, Serialize)]
@@ -114,6 +124,7 @@ fn name(kind: &Kind) -> &'static str {
 }
 fn state_name(state: &crate::State) -> &'static str {
     match state {
+        crate::State::Available => "available",
         crate::State::Configured => "configured",
         crate::State::Discovered => "discovered",
         crate::State::ObservedAction => "observed",
@@ -148,6 +159,10 @@ fn empty_card(id: String, kind: &str, label: String, source: Source, group: Stri
         child_id: None,
         spawn: false,
         usage: None,
+        context_window: None,
+        status: None,
+        ended: None,
+        tool_references: Vec::new(),
         detail: None,
         item_index: None,
     }
@@ -189,6 +204,7 @@ pub fn current_baseline(
         parent_id: None,
         coverage: "configured",
         imported: true,
+        origin: "configuration",
     };
     let cards = baseline
         .items
@@ -262,8 +278,8 @@ pub fn open(
         .collect();
     // Baseline is current configuration, not historical inclusion. A session's
     // recorded cwd is metadata, never authorization to read an arbitrary folder.
-    let baseline = if let Some(workspace) = workspace {
-        match baseline::discover(workspace, home, encoding.as_deref()) {
+    let mut baseline = if let Some(workspace) = workspace {
+        match baseline::discover(workspace, None, encoding.as_deref()) {
             Ok(evidence) => evidence,
             Err(_) => {
                 diagnostics.push("Current workspace baseline unavailable".into());
@@ -273,15 +289,44 @@ pub fn open(
     } else {
         Evidence::default()
     };
+    // The current harness inventory is distinct from the historical request.
+    // It can be inspected even when the selected session's workspace is closed.
+    if let Some(home) = home {
+        let inventory = baseline::inventory(home, encoding.as_deref());
+        let offset = baseline.items.len();
+        for (index, mut item) in inventory.items.into_iter().enumerate() {
+            if baseline.items.iter().any(|existing| {
+                existing.kind == item.kind
+                    && existing.source.path == item.source.path
+                    && existing.label == item.label
+            }) {
+                continue;
+            }
+            item.id = format!("inventory:{}", offset + index);
+            baseline.items.push(item);
+        }
+        baseline.diagnostics.extend(inventory.diagnostics);
+    }
     let mut cards = Vec::new();
+    let mut inventory_cards = Vec::new();
     for (index, item) in baseline.items.iter().enumerate() {
-        let mut card = item_card(item, index, true, "Startup · current configuration".into());
+        let is_inventory = item.id.starts_with("inventory:");
+        let group = if is_inventory {
+            "Current harness inventory"
+        } else {
+            "Startup · current configuration"
+        };
+        let mut card = item_card(item, index, true, group.into());
         if let Ok(Some(text)) = baseline::instruction_preview(item) {
             card.preview = Some(excerpt(&text));
         }
-        cards.push(card);
+        if is_inventory {
+            inventory_cards.push(card);
+        } else {
+            cards.push(card);
+        }
     }
-    let baseline_count = cards.len();
+    let startup_count = cards.len();
     let mut groups = HashMap::new();
     for (index, turn) in observed.turns.iter().enumerate() {
         let group = format!("Turn {}", index + 1);
@@ -315,12 +360,19 @@ pub fn open(
         let mut card = empty_card(
             usage.id.clone(),
             "usage",
-            "Reported usage observation".into(),
+            if usage.coverage == "response" {
+                "Model response · reported tokens".into()
+            } else {
+                "Reported usage observation".into()
+            },
             usage.source.clone(),
             group,
         );
         card.timestamp = usage.timestamp.clone();
         card.model = usage.model.clone();
+        if usage.coverage == "response" {
+            card.request = Some(usage.id.clone());
+        }
         card.usage = Some(Usage {
             input: Some(usage.input_tokens),
             output: usage.output_tokens,
@@ -354,6 +406,14 @@ pub fn open(
     // Second sequential pass only over the explicitly selected file. Decode
     // known user/assistant/tool text, screen sensitive content, retain excerpts.
     let mut reader = BufReader::new(File::open(&session.path)?);
+    let mut projector = codex_events::Projector::new(&session.path, &cards);
+    let mut mirrored = HashMap::<String, (String, String, String)>::new();
+    let selected_encoding = encoding.as_deref().or_else(|| {
+        observed
+            .model
+            .as_deref()
+            .and_then(baseline::encoding_for_model)
+    });
     let mut line = 0;
     loop {
         let mut bytes = Vec::new();
@@ -372,6 +432,7 @@ pub fn open(
             }
             continue;
         }
+        projector.observe(&bytes, line, &mut cards, selected_encoding);
         let Some(&index) = by_line.get(&line) else {
             continue;
         };
@@ -379,9 +440,34 @@ pub fn open(
             continue;
         };
         if let Some(preview) =
-            preview_record(&observed.items[item_index], &bytes, encoding.as_deref())
+            preview_record(&observed.items[item_index], &bytes, selected_encoding)
         {
             cards[index].preview = Some(excerpt(&preview.text));
+            if cards[index].kind == "message" {
+                use sha2::{Digest, Sha256};
+                let role = if cards[index].label == "User message" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                if !preview.redacted {
+                    mirrored.insert(
+                        cards[index].id.clone(),
+                        (
+                            cards[index].group.clone(),
+                            role.into(),
+                            format!("{:x}", Sha256::digest(preview.text.as_bytes())),
+                        ),
+                    );
+                }
+                if role == "user" {
+                    cards[index].label = "User-role context".into();
+                }
+            }
+            if cards[index].kind == "tool_call" && cards[index].label == "exec" {
+                cards[index].label = "Code-mode exec wrapper".into();
+                cards[index].tool_references = codex_events::referenced_tools(&preview.text);
+            }
             cards[index].measurement = preview.measurement;
             if cards[index].kind == "tool_result" {
                 let spawn = cards[index]
@@ -400,7 +486,9 @@ pub fn open(
                     if let Some(result) = serde_json::from_slice::<crate::ToolTextRecord>(&bytes)
                         .ok()
                         .and_then(|record| record.payload.output)
-                        .and_then(|text| serde_json::from_str::<SpawnResult>(&text).ok())
+                        .and_then(|output| {
+                            serde_json::from_str::<SpawnResult>(output.as_single_text()?).ok()
+                        })
                     {
                         if !result.agent_id.is_empty() {
                             cards[spawn].child_id = Some(result.agent_id);
@@ -410,14 +498,69 @@ pub fn open(
             }
         }
     }
-    cards[baseline_count..].sort_by_key(|card| card.source.line.unwrap_or_default());
+    // Coalesce an exact duplicate message representation only when the
+    // completed user/assistant event independently identifies its role.
+    cards.retain(|card| {
+        !mirrored
+            .get(&card.id)
+            .is_some_and(|identity| projector.completed_messages.contains(identity))
+    });
+    let confirmed_prompt_groups: HashSet<_> = projector
+        .extra
+        .iter()
+        .filter(|card| card.kind == "user_prompt")
+        .map(|card| card.group.clone())
+        .collect();
+    for card in &mut cards {
+        if card.label == "User-role context" && confirmed_prompt_groups.contains(&card.group) {
+            card.label = "Additional user-role context · origin unverified".into();
+            card.preview = None;
+            card.measurement = None;
+            card.item_index = None;
+        }
+    }
+    cards.extend(projector.extra);
+    let capacities: HashMap<_, _> = cards
+        .iter()
+        .filter_map(|card| {
+            if card.kind == "turn" {
+                card.context_window
+                    .map(|capacity| (card.group.clone(), capacity))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for card in &mut cards {
+        if card.usage.is_some() {
+            card.context_window = capacities.get(&card.group).copied();
+        }
+    }
+
+    // Preserve the originally observed spawn call for a known child, and do
+    // not count a second spawn branch or unlinked inherited spawn calls.
+    let mut child_ids = HashSet::new();
+    for card in &mut cards {
+        if let Some(child) = &card.child_id {
+            if !child_ids.insert(child.clone()) {
+                card.child_id = None;
+                card.spawn = false;
+            }
+        } else {
+            card.spawn = false;
+        }
+    }
+    let startup_end = startup_count.min(cards.len());
+    cards[startup_end..].sort_by_key(|card| card.source.line.unwrap_or_default());
+    cards.extend(inventory_cards);
+    let resolved_encoding = selected_encoding.map(str::to_owned).or(encoding);
     Ok(Document {
         session,
         cards,
         diagnostics,
         baseline,
         observed,
-        encoding,
+        encoding: resolved_encoding,
         inline_children: HashMap::new(),
     })
 }
@@ -490,10 +633,17 @@ impl Document {
             .and_then(|id| self.inline_children.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&self.cards);
+        let include_inventory = scope == "Current harness inventory"
+            || filter == "available_skills"
+            || filter.starts_with("id:inventory:");
         let scoped: Vec<_> = cards
             .iter()
             .filter(|card| {
-                scope == "all" || card.group == scope || card.request.as_deref() == Some(scope)
+                if scope == "all" {
+                    include_inventory || card.group != "Current harness inventory"
+                } else {
+                    card.group == scope || card.request.as_deref() == Some(scope)
+                }
             })
             .collect();
         let mut scopes = vec![Scope {
@@ -521,7 +671,7 @@ impl Document {
         for card in &scoped {
             if matches!(
                 card.kind.as_str(),
-                "skill" | "tool_call" | "tool_definition"
+                "skill" | "tool_call" | "tool_definition" | "mcp_call" | "command"
             ) {
                 *rail
                     .entry((&card.label, &card.kind, &card.state))
@@ -529,6 +679,10 @@ impl Document {
             }
         }
         let stats = stats(&scoped);
+        let (spend, _) = summary::spend(&scoped);
+        let turn_summaries = summary::turns(cards);
+        let capabilities = summary::capabilities(&scoped, cards);
+        let composition = summary::composition(&scoped);
         let mut known_text_tokens = None;
         let mut unknown_text_items = 0;
         let mut unique = HashSet::new();
@@ -553,7 +707,18 @@ impl Document {
                     || match filter {
                         "instructions" => card.kind == "instruction",
                         "skills" => card.kind == "skill",
+                        "tool_definition" => card.kind == "tool_definition",
                         "tool_calls" => card.kind == "tool_call",
+                        "mcp_calls" => card.kind == "mcp_call",
+                        "commands" => card.kind == "command",
+                        "available_skills" => {
+                            card.kind == "skill"
+                                && matches!(card.state.as_str(), "available" | "configured")
+                        }
+                        "observed_skills" => {
+                            card.kind == "skill"
+                                && matches!(card.state.as_str(), "observed" | "included")
+                        }
                         "agents" => card.spawn || card.child_id.is_some(),
                         "turns" => card.group.starts_with("Turn "),
                         name => name
@@ -580,6 +745,10 @@ impl Document {
             total,
             known_text_tokens,
             unknown_text_items,
+            spend,
+            turn_summaries,
+            capabilities,
+            composition,
             next: (offset + PAGE_SIZE < total).then_some(offset + PAGE_SIZE),
         }
     }

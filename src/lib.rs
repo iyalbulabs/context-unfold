@@ -34,6 +34,7 @@ pub enum Kind {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
+    Available,
     Configured,
     Discovered,
     ObservedAction,
@@ -188,6 +189,7 @@ struct RecordPayload {
     usage: Option<ReportedUsage>,
     turn_id: Option<String>,
     tools: Option<Vec<ToolDescriptor>>,
+    base_instructions: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -303,6 +305,21 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                 if let Some(payload) = record.payload {
                     evidence.session_id = payload.id;
                     evidence.session_cwd = payload.cwd;
+                    if payload.base_instructions.is_some() {
+                        evidence.items.push(Item {
+                            id: format!("item:{line}:baseline"),
+                            kind: Kind::Instruction,
+                            label: "Session baseline instruction record · body withheld".into(),
+                            state: State::ObservedAction,
+                            source: source(path, Some(line)),
+                            scope: path.to_string_lossy().into_owned(),
+                            timestamp: record.timestamp.clone(),
+                            content_hash: None,
+                            measurement: None,
+                            model: model.clone(),
+                            record_hash: None,
+                        });
+                    }
                 }
             }
             (Some("response_item"), Some("message")) => {
@@ -310,6 +327,29 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                     .payload
                     .as_ref()
                     .and_then(|payload| payload.role.as_deref());
+                if matches!(role, Some("developer" | "system")) {
+                    let id = format!("item:{line}:context");
+                    if let Some(turn) = current_turn {
+                        evidence.turns[turn].item_ids.push(id.clone());
+                    }
+                    evidence.items.push(Item {
+                        id,
+                        kind: Kind::Instruction,
+                        label: format!(
+                            "{}-role context · body withheld",
+                            role.unwrap_or("provider")
+                        ),
+                        state: State::ObservedAction,
+                        source: source(path, Some(line)),
+                        scope: path.to_string_lossy().into_owned(),
+                        timestamp: record.timestamp.clone(),
+                        content_hash: None,
+                        measurement: None,
+                        model: model.clone(),
+                        record_hash: None,
+                    });
+                    continue;
+                }
                 if let Some(role @ ("user" | "assistant")) = role {
                     let id = format!("item:{line}");
                     if let Some(turn) = current_turn {
@@ -541,7 +581,15 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                     record_hash: None,
                 });
             }
-            (Some("event_msg" | "response_item"), _) => {}
+            (
+                Some(
+                    "event_msg"
+                    | "response_item"
+                    | "world_state"
+                    | "inter_agent_communication_metadata",
+                ),
+                _,
+            ) => {}
             _ => evidence.diagnostics.push(Diagnostic {
                 source: source(path, Some(line)),
                 message: "unsupported record type",
@@ -582,20 +630,66 @@ pub struct TextPreview {
 }
 
 #[derive(Deserialize)]
-struct ToolTextRecord {
-    payload: ToolTextPayload,
+pub(crate) struct ToolTextRecord {
+    pub(crate) payload: ToolTextPayload,
 }
 
 #[derive(Deserialize)]
-struct ToolTextPayload {
+pub(crate) struct ToolTextPayload {
     arguments: Option<String>,
     input: Option<String>,
-    output: Option<String>,
+    output: Option<ToolOutput>,
     content: Option<Vec<MessageContent>>,
 }
 
 #[derive(Deserialize)]
-struct MessageContent {
+#[serde(untagged)]
+pub(crate) enum ToolOutput {
+    Text(String),
+    Parts(Vec<MessageContent>),
+    #[allow(dead_code)]
+    Other(serde::de::IgnoredAny),
+}
+
+impl ToolOutput {
+    pub(crate) fn as_single_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    fn into_text_and_exactness(self) -> Option<(String, bool)> {
+        match self {
+            Self::Text(text) => Some((text, true)),
+            Self::Parts(parts) => {
+                if parts.is_empty() {
+                    return None;
+                }
+                let all_text = parts.iter().all(|part| {
+                    matches!(part.kind.as_str(), "input_text" | "output_text" | "text")
+                        && part.text.is_some()
+                });
+                let texts: Vec<_> = parts
+                    .into_iter()
+                    .filter(|part| {
+                        matches!(part.kind.as_str(), "input_text" | "output_text" | "text")
+                    })
+                    .filter_map(|part| part.text)
+                    .collect();
+                if texts.is_empty() {
+                    None
+                } else {
+                    Some((texts.join("\n"), all_text))
+                }
+            }
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MessageContent {
     #[serde(rename = "type")]
     kind: String,
     text: Option<String>,
@@ -639,14 +733,14 @@ pub(crate) fn preview_record(
         return None;
     }
     let record = serde_json::from_slice::<ToolTextRecord>(bytes).ok()?;
-    let text = if item.kind == Kind::ToolCall {
-        record.payload.arguments.or(record.payload.input)
+    let (text, exact) = if item.kind == Kind::ToolCall {
+        (record.payload.arguments.or(record.payload.input)?, true)
     } else if item.kind == Kind::ToolResult {
-        record.payload.output
+        record.payload.output?.into_text_and_exactness()?
     } else {
         // Only a single explicit text part has an unambiguous exact text count.
         // Multimodal or multipart messages remain opaque.
-        record.payload.content.and_then(|mut parts| {
+        let text = record.payload.content.and_then(|mut parts| {
             if parts.len() != 1 {
                 return None;
             }
@@ -656,15 +750,15 @@ pub(crate) fn preview_record(
             } else {
                 None
             }
-        })
+        })?;
+        (text, true)
     };
-    let text = text?;
     let (visible, redacted) = baseline::redact(&text);
     let encoding =
         encoding.or_else(|| item.model.as_deref().and_then(baseline::encoding_for_model));
     Some(TextPreview {
         text: visible,
         redacted,
-        measurement: (!redacted).then(|| measure_text(&text, encoding)),
+        measurement: (exact && !redacted).then(|| measure_text(&text, encoding)),
     })
 }

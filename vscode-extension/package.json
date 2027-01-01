@@ -2,7 +2,7 @@
   "name": "context-unfold",
   "displayName": "Context Unfold",
   "description": "Inspect agent context, step by step, inside VS Code.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "iyalbulabs",
   "license": "MIT",
   "repository": {
@@ -58,6 +58,11 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "contextUnfold.toggleBackgroundSessions",
+        "title": "Context Unfold: Toggle Subagent & Guardian Sessions",
+        "icon": "$(filter)"
+      },
+      {
         "command": "contextUnfold.addFile",
         "title": "Context Unfold: Add Session File",
         "icon": "$(add)"
@@ -86,6 +91,11 @@
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "contextUnfold.toggleBackgroundSessions",
+          "when": "view == contextUnfold.sessions",
+          "group": "navigation@0"
+        },
         {
           "command": "contextUnfold.refresh",
           "when": "view == contextUnfold.sessions",

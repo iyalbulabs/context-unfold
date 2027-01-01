@@ -2,13 +2,18 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
 import { WorkerClient } from './worker';
 
 import { discoverHarnesses, labels, type Provider, type ApprovedSource, type Harness } from './discovery';
 
-interface Session { provider: Provider; id: string; title: string; path: string; workspace: string | null; modified_ms: number | null; created_ms: number | null; created_source: string; coverage: string; parent_id: string | null }
+interface Session { provider: Provider; id: string; title: string; path: string; workspace: string | null; modified_ms: number | null; created_ms: number | null; created_source: string; coverage: string; parent_id: string | null; origin: string }
 interface Catalog { sessions: Session[]; issues: string[] }
-type Node = { type: 'all' } | { type: 'harnesses' } | { type: 'provider'; provider: Provider } | { type: 'session'; session: Session } | { type: 'notice'; label: string };
+type Node = { type: 'provider'; provider: Provider } | { type: 'session'; session: Session } | { type: 'notice'; label: string };
+
+function originLabel(origin: string) {
+  return ({user:'User',guardian_review:'Guardian review',subagent:'Subagent',top_level:'Top-level session',chat:'Saved chat',imported:'Imported',unknown:'Origin unknown'} as Record<string,string>)[origin] || 'Origin unknown';
+}
 
 class SessionTree implements vscode.TreeDataProvider<Node> {
   private changes = new vscode.EventEmitter<Node | undefined>();
@@ -16,50 +21,64 @@ class SessionTree implements vscode.TreeDataProvider<Node> {
   catalog: Catalog = { sessions: [], issues: [] };
   harnesses: Harness[] = [];
   loading = true;
+  hideBackground = false;
 
   update(catalog: Catalog, harnesses: Harness[] = this.harnesses) {
     this.catalog = catalog; this.harnesses = harnesses; this.loading = false;
     this.changes.fire(undefined);
   }
 
+  toggleBackground(): boolean {
+    this.hideBackground = !this.hideBackground;
+    this.changes.fire(undefined);
+    return this.hideBackground;
+  }
+
+  private isBackground(session: Session): boolean {
+    return session.origin === 'subagent' || session.origin === 'guardian_review';
+  }
+
   getChildren(node?: Node): Node[] {
-    if (!node) return [
-      { type: 'all' }, { type: 'harnesses' },
-      ...this.catalog.issues.map(label => ({ type: 'notice' as const, label })),
-    ];
-    if (node.type === 'all') return this.catalog.sessions.length
-      ? this.catalog.sessions.map(session => ({ type: 'session', session }))
-      : [{ type: 'notice', label: this.loading ? 'Discovering local sessions…' : 'No local session records found' }];
-    if (node.type === 'harnesses') {
+    if (!node) {
       const providers = new Set([...this.harnesses.map(harness => harness.provider), ...this.catalog.sessions.map(session => session.provider)]);
-      return providers.size ? [...providers].sort((a,b)=>labels[a].localeCompare(labels[b])).map(provider => ({type:'provider',provider}))
-        : [{ type: 'notice', label: 'No known local harness stores found' }];
+      if (!providers.size) return [{ type: 'notice', label: this.loading ? 'Discovering local sessions…' : 'No local session records found' }];
+      const newest = (provider: Provider) => this.catalog.sessions.find(session => session.provider === provider)?.created_ms ?? -1;
+      return [
+        ...[...providers].sort((a,b)=>newest(b)-newest(a)||labels[a].localeCompare(labels[b])).map(provider=>({type:'provider' as const,provider})),
+        ...this.catalog.issues.map(label=>({type:'notice' as const,label})),
+      ];
     }
     if (node.type === 'provider') {
-      const matches = this.catalog.sessions.filter(session => session.provider === node.provider);
+      const all = this.catalog.sessions.filter(session => session.provider === node.provider);
+      const matches = this.hideBackground ? all.filter(session => !this.isBackground(session)) : all;
       if (matches.length) return matches.map(session => ({ type: 'session', session }));
+      if (all.length && this.hideBackground) return [{ type: 'notice', label: `${all.length} background subagent/review sessions hidden` }];
       return [{ type: 'notice', label: this.harnesses.find(harness => harness.provider === node.provider)?.detail || 'No records found' }];
     }
     return [];
   }
 
   getTreeItem(node: Node): vscode.TreeItem {
-    if (node.type === 'all') {
-      const item = new vscode.TreeItem('All sessions', vscode.TreeItemCollapsibleState.Expanded);
-      item.description = this.loading ? 'Scanning…' : String(this.catalog.sessions.length);
-      item.iconPath = new vscode.ThemeIcon('history');
-      return item;
-    }
-    if (node.type === 'harnesses') {
-      const item = new vscode.TreeItem('Agent harnesses', vscode.TreeItemCollapsibleState.Collapsed);
-      item.description = String(this.harnesses.length) + ' detected';
-      item.iconPath = new vscode.ThemeIcon('extensions');
-      return item;
-    }
     if (node.type === 'provider') {
       const harness = this.harnesses.find(item => item.provider === node.provider);
-      const item = new vscode.TreeItem(labels[node.provider], vscode.TreeItemCollapsibleState.Collapsed);
-      item.description = String(this.catalog.sessions.filter(session => session.provider === node.provider).length) + ' sessions';
+      const item = new vscode.TreeItem(labels[node.provider], node.provider === 'codex' ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed);
+      item.id = 'harness:' + node.provider;
+      const all = this.catalog.sessions.filter(session => session.provider === node.provider);
+      const subagents = all.filter(session => session.origin === 'subagent').length;
+      const reviews = all.filter(session => session.origin === 'guardian_review').length;
+      const primary = all.length - subagents - reviews;
+      if (subagents || reviews) {
+        if (this.hideBackground) {
+          item.description = `${primary} user (${subagents + reviews} hidden)`;
+        } else {
+          const parts = [`${primary} user`];
+          if (subagents) parts.push(`${subagents} subagent`);
+          if (reviews) parts.push(`${reviews} review`);
+          item.description = parts.join(' · ');
+        }
+      } else {
+        item.description = `${all.length} session${all.length === 1 ? '' : 's'}`;
+      }
       item.tooltip = (harness?.detail || 'Imported evidence') + (harness?.roots.length ? '\n' + harness.roots.join('\n') : '');
       item.iconPath = new vscode.ThemeIcon('terminal');
       return item;
@@ -70,12 +89,12 @@ class SessionTree implements vscode.TreeDataProvider<Node> {
     }
     const session = node.session;
     const item = new vscode.TreeItem(session.title);
-    // The same session may appear in All sessions and a harness group. VS Code
-    // requires unique tree identities across appearances, so let it assign IDs.
+    item.id = session.path;
     const created = session.created_ms != null ? new Date(session.created_ms).toLocaleString() : 'Creation unknown';
-    item.description = labels[session.provider] + ' · ' + created + (session.workspace ? ' · ' + path.basename(session.workspace) : '');
-    item.tooltip = [session.path, 'Created: ' + created + ' (' + session.created_source + ')', session.coverage, session.workspace || 'Workspace unavailable'].join('\n');
-    item.iconPath = new vscode.ThemeIcon(session.parent_id ? 'git-branch' : 'comment-discussion');
+    const origin = originLabel(session.origin);
+    item.description = origin + ' · ' + created + (session.workspace ? ' · ' + path.basename(session.workspace) : '');
+    item.tooltip = [session.path, 'Created: ' + created + ' (' + session.created_source + ')', 'Origin: ' + origin, session.coverage, session.workspace || 'Workspace unavailable'].join('\n');
+    item.iconPath = new vscode.ThemeIcon(session.origin === 'guardian_review' ? 'shield' : session.origin === 'subagent' ? 'git-branch' : 'comment-discussion');
     item.command = { command: 'contextUnfold.open', title: 'Open Session', arguments: [session] };
     return item;
   }
@@ -93,15 +112,20 @@ export function activate(context: vscode.ExtensionContext) {
   let demoSources: ApprovedSource[] = [];
   let panel: vscode.WebviewPanel | undefined;
   let selected: Session | undefined;
+  let baselineWorkspace: string | undefined;
+  let encodingOverride: string | null | undefined;
   let selectedPayload: any;
   let generation = 0;
   let ready = false;
   const allowedDocuments = new Set<string>();
   const workspacePaths = () => (vscode.workspace.workspaceFolders || []).filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath);
-  const encoding = () => {
+  const inventoryHome = () => vscode.workspace.getConfiguration('contextUnfold').get<string>('codexHome', '') ||
+    (vscode.workspace.getConfiguration('contextUnfold').get<boolean>('autoDiscover', true) ? process.env.CODEX_HOME || path.join(homedir(), '.codex') : null);
+  const configuredEncoding = () => {
     const value = vscode.workspace.getConfiguration('contextUnfold').get<string>('encoding', 'auto');
     return value === 'auto' ? null : value;
   };
+  const activeEncoding = () => encodingOverride !== undefined ? encodingOverride : configuredEncoding();
 
   async function refresh() {
     const automatic = vscode.workspace.getConfiguration('contextUnfold').get<boolean>('autoDiscover', true)
@@ -123,8 +147,16 @@ export function activate(context: vscode.ExtensionContext) {
     const created = vscode.window.createWebviewPanel('contextUnfold.editor', 'Context Unfold', vscode.ViewColumn.Active,
       { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [root] });
     panel = created; ready = false;
-    created.onDidDispose(() => { if (panel === created) { panel = undefined; ready = false; selected = undefined; generation++; allowedDocuments.clear(); } });
+    created.onDidDispose(() => { if (panel === created) { panel = undefined; ready = false; selected = undefined; baselineWorkspace = undefined; generation++; allowedDocuments.clear(); } });
     created.webview.onDidReceiveMessage(async (message: any) => {
+      if (message?.type === 'encoding') {
+        if (['auto','o200k_base','cl100k_base'].includes(message.value)) {
+          encodingOverride = message.value === 'auto' ? null : message.value;
+          if (selected) await open(selected, encodingOverride);
+          else if (baselineWorkspace) await openBaseline(baselineWorkspace);
+        }
+        return;
+      }
       if (message?.type === 'ready') {
         ready = true;
         if (selectedPayload) created.webview.postMessage(selectedPayload);
@@ -137,7 +169,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (!['page', 'preview', 'child'].includes(operation)) throw new Error('Unsupported operation');
         const data = await worker.request({
           operation, path: message.path, branch: message.branch ?? null, scope: message.scope ?? 'all',
-          filter: message.filter ?? '', offset: message.offset ?? 0, card: message.card, child: message.child, encoding: encoding(),
+          filter: message.filter ?? '', offset: message.offset ?? 0, card: message.card, child: message.child, encoding: activeEncoding(),
         });
         if (current !== generation) throw new Error('Selection changed');
         if (operation === 'child' && data?.session?.path) allowedDocuments.add(data.session.path);
@@ -155,10 +187,12 @@ export function activate(context: vscode.ExtensionContext) {
     return created;
   }
 
-  async function open(session: Session) {
+  async function open(session: Session, override?: string | null) {
     if (!tree.catalog.sessions.some(item => item.path === session.path)) throw new Error('Session was not discovered');
     const current = ++generation;
+    const selectedEncoding = override === undefined ? activeEncoding() : override;
     selected = session;
+    baselineWorkspace = undefined;
     selectedPayload = undefined;
     allowedDocuments.clear();
     const editor = await createPanel();
@@ -168,14 +202,29 @@ export function activate(context: vscode.ExtensionContext) {
     const workspace = session.id === "synthetic-demo" ? vscode.Uri.joinPath(context.extensionUri, "demo", "workspace").fsPath : folders.find(folder => session.workspace && (session.workspace === folder || session.workspace.startsWith(folder + path.sep))) || null;
     try {
       const data = await worker.request({ operation: 'open', path: session.path, workspace,
-        codex_home: session.id === "synthetic-demo" ? null : vscode.workspace.getConfiguration('contextUnfold').get<string>('codexHome', '') || null, encoding: encoding() });
+        codex_home: session.id === "synthetic-demo" ? null : inventoryHome(), encoding: selectedEncoding });
       if (current !== generation) return;
       allowedDocuments.add(session.path);
-      selectedPayload = { type: 'session', data };
+      selectedPayload = { type: 'session', data: {...data, encoding: selectedEncoding} };
     } catch (error) {
       if (current !== generation) return;
       selectedPayload = { type: 'error', error: String(error) };
     }
+    if (ready) editor.webview.postMessage(selectedPayload);
+  }
+
+  async function openBaseline(workspace: string) {
+    selected = undefined; baselineWorkspace = workspace; selectedPayload = undefined; allowedDocuments.clear();
+    const current = ++generation;
+    const selectedEncoding = activeEncoding();
+    const editor = await createPanel();
+    editor.title = 'Context Unfold: Current baseline';
+    editor.webview.postMessage({ type: 'loading' });
+    const data = await worker.request({ operation: 'baseline', workspace,
+      codex_home: inventoryHome(), encoding: selectedEncoding });
+    if (current !== generation) return;
+    allowedDocuments.add(workspace);
+    selectedPayload = { type: 'session', data: { ...data, encoding: selectedEncoding } };
     if (ready) editor.webview.postMessage(selectedPayload);
   }
 
@@ -189,17 +238,11 @@ export function activate(context: vscode.ExtensionContext) {
     const folders = workspacePaths();
     const workspace = folders.length === 1 ? folders[0] : await vscode.window.showQuickPick(folders, { placeHolder: 'Choose a workspace' });
     if (!workspace) return;
-    selected = undefined; selectedPayload = undefined; allowedDocuments.clear();
-    const current = ++generation;
-    const editor = await createPanel();
-    editor.title = 'Context Unfold: Current baseline';
-    editor.webview.postMessage({ type: 'loading' });
-    const data = await worker.request({ operation: 'baseline', workspace,
-      codex_home: vscode.workspace.getConfiguration('contextUnfold').get<string>('codexHome', '') || null, encoding: encoding() });
-    if (current !== generation) return;
-    allowedDocuments.add(workspace);
-    selectedPayload = { type: 'session', data };
-    if (ready) editor.webview.postMessage(selectedPayload);
+    await openBaseline(workspace);
+  });
+  register('contextUnfold.toggleBackgroundSessions', async () => {
+    const hidden = tree.toggleBackground();
+    view.message = hidden ? 'Showing user & top-level sessions only' : undefined;
   });
   register('contextUnfold.refresh', refresh);
   register('contextUnfold.open', async (session?: Session) => {

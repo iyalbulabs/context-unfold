@@ -424,7 +424,14 @@ pub(crate) fn redact(text: &str) -> (String, bool) {
                 "api-key",
                 "apikey",
                 "bearer ",
-                "token",
+                "access_token",
+                "refresh_token",
+                "auth_token",
+                "api_token",
+                "id_token",
+                "session_token",
+                "token=",
+                "token:",
                 "sk-",
                 "ghp_",
                 "github_pat_",
@@ -465,4 +472,137 @@ pub(crate) fn redact(text: &str) -> (String, bool) {
         }
     }
     (output, changed)
+}
+
+/// Current local capabilities. A cached descriptor is evidence of availability,
+/// never proof that it was selected or included in a historical request.
+pub fn inventory(home: &Path, encoding: Option<&str>) -> Evidence {
+    let mut evidence = Evidence::default();
+    if !real_dir(home) {
+        return evidence;
+    }
+    let config_path = home.join("config.toml");
+    if let Some(value) = config(&config_path, &mut evidence) {
+        evidence.model = value.model;
+        for (name, settings) in value.mcp_servers {
+            if settings.enabled == Some(false) {
+                continue;
+            }
+            configured_item(
+                &mut evidence,
+                &config_path,
+                home,
+                format!("MCP server: {name}"),
+                Kind::ToolDefinition,
+                None,
+                None,
+            );
+        }
+    }
+    let selected = encoding.or_else(|| evidence.model.as_deref().and_then(encoding_for_model));
+    instructions(
+        home,
+        &["AGENTS.override.md".into(), "AGENTS.md".into()],
+        &mut evidence,
+        selected,
+    );
+    if let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let root = user_home.join(".agents");
+        if real_dir(&root) {
+            skills(&root.join("skills"), &mut evidence, selected);
+        }
+    }
+    skills(&home.join("skills"), &mut evidence, selected);
+    skills(&home.join("skills/.system"), &mut evidence, selected);
+    for item in &mut evidence.items {
+        if item.kind == Kind::Skill {
+            item.state = State::Available;
+        }
+    }
+    let cache = home.join("plugins/cache");
+    if real_dir(&home.join("plugins")) && real_dir(&cache) {
+        // Only known plugin cache layout: marketplace/plugin/version/skills.
+        // Never inspect scripts, auth, or arbitrary plugin configuration.
+        fn dirs(path: &Path) -> Vec<PathBuf> {
+            if !real_dir(path) {
+                return Vec::new();
+            }
+            let mut paths: Vec<_> = fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| real_dir(path))
+                .collect();
+            paths.sort();
+            paths
+        }
+        let mut seen = std::collections::HashSet::new();
+        for marketplace in dirs(&cache) {
+            for plugin in dirs(&marketplace) {
+                let mut versions = dirs(&plugin);
+                versions.reverse();
+                for version in versions {
+                    let root = version.join("skills");
+                    for skill in dirs(&root) {
+                        let name = skill
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let path = skill.join("SKILL.md");
+                        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                            continue;
+                        }
+                        if !seen.insert((marketplace.clone(), plugin.clone(), name.clone())) {
+                            continue;
+                        }
+                        let descriptor = skill_header(&path).ok().flatten();
+                        configured_item(
+                            &mut evidence,
+                            &path,
+                            &root,
+                            name,
+                            Kind::Skill,
+                            descriptor.as_deref(),
+                            selected,
+                        );
+                        if let Some(item) = evidence.items.last_mut() {
+                            item.state = State::Available;
+                        }
+                    }
+                    // Read only MCP declaration names from each known plugin manifest.
+                    let manifest = version.join(".mcp.json");
+                    if let Ok(Some(text)) = read_regular(&manifest) {
+                        #[derive(serde::Deserialize)]
+                        struct Manifest {
+                            #[serde(rename = "mcpServers", default)]
+                            servers: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+                        }
+                        if let Ok(value) = serde_json::from_str::<Manifest>(&text) {
+                            for name in value.servers.keys() {
+                                let key =
+                                    (marketplace.clone(), plugin.clone(), format!("mcp:{name}"));
+                                if seen.insert(key) {
+                                    configured_item(
+                                        &mut evidence,
+                                        &manifest,
+                                        &version,
+                                        format!("Plugin MCP: {name}"),
+                                        Kind::ToolDefinition,
+                                        None,
+                                        None,
+                                    );
+                                    if let Some(item) = evidence.items.last_mut() {
+                                        item.state = State::Available;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    evidence
 }

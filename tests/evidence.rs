@@ -233,11 +233,12 @@ fn visible_messages_are_observed_and_provider_or_reasoning_content_is_ignored() 
     let evidence = context_unfold::codex_session(&path).unwrap();
     assert_eq!(evidence.session_id.as_deref(), Some("fixture"));
     assert_eq!(evidence.session_cwd.as_deref(), Some("/synthetic"));
-    assert_eq!(evidence.items.len(), 1);
-    assert_eq!(evidence.items[0].kind, Kind::Message);
+    assert_eq!(evidence.items.len(), 2);
+    assert_eq!(evidence.items[0].kind, Kind::Instruction);
+    assert_eq!(evidence.items[1].kind, Kind::Message);
     assert_eq!(evidence.items[0].state, State::ObservedAction);
     assert_eq!(
-        context_unfold::tool_preview(&evidence.items[0], None)
+        context_unfold::tool_preview(&evidence.items[1], None)
             .unwrap()
             .unwrap()
             .measurement
@@ -340,4 +341,207 @@ fn codex_tool_discovery_and_configuration_are_metadata_only() {
             .unwrap()
             .contains("SYNTHETIC-PROTECTED")
     );
+}
+
+#[test]
+fn turn_overview_uses_explicit_prompt_and_provider_response_usage() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let fixture = concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"synthetic\",\"thread_source\":\"user\",\"source\":\"vscode\"}}\n",
+        "{\"type\":\"event_msg\",\"timestamp\":\"2027-01-01T00:00:00Z\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t\",\"model_context_window\":1000}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello world\"}]}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"id\":\"prompt\",\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}}}\n",
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"wrapper\",\"input\":\"await tools.mcp__example__search({});\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"wrapper\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nOutput:\\nok\"}]}}\n",
+        "{\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"req1\",\"turn_id\":\"t\",\"usage\":{\"input_tokens\":100,\"cached_input_tokens\":20,\"output_tokens\":5}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"McpToolCall\",\"id\":\"mcp1\",\"server\":\"example\",\"tool\":\"search\",\"status\":\"completed\"}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"id\":\"cmd1\",\"command\":\"ls\",\"exit_code\":0}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"AgentMessage\",\"id\":\"answer\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"Text\",\"text\":\"Done.\"}]}}}\n",
+        "{\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"req2\",\"turn_id\":\"t\",\"usage\":{\"input_tokens\":120,\"cached_input_tokens\":80,\"output_tokens\":3}}}\n",
+        "{\"type\":\"event_msg\",\"timestamp\":\"2027-01-01T00:00:01Z\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t\"}}\n"
+    );
+    fs::write(&path, fixture).unwrap();
+    let session = session_metadata(&path, Provider::Codex, true).unwrap();
+    assert_eq!(session.origin, "user");
+    let doc = inspector::open(session, None, None, Some("o200k_base".into())).unwrap();
+    let page = serde_json::to_value(doc.page(None, "all", "", 0)).unwrap();
+    assert_eq!(page["spend"]["requests"], 2);
+    assert_eq!(page["spend"]["input"], 220);
+    assert_eq!(page["spend"]["cached"], 100);
+    assert_eq!(page["spend"]["fresh_input"], 120);
+    assert_eq!(page["spend"]["output"], 8);
+    assert_eq!(page["spend"]["peak_input"], 120);
+    assert_eq!(page["spend"]["context_window"], 1000);
+    assert_eq!(page["turn_summaries"][0]["prompt"], "hello world");
+    assert_eq!(page["turn_summaries"][0]["prompt_line"], 4);
+    assert_eq!(page["turn_summaries"][0]["answer"], "Done.");
+    assert_eq!(page["capabilities"]["observed_mcp"], 1);
+    assert_eq!(page["capabilities"]["mcp_references"], 1);
+    assert_eq!(page["capabilities"]["executed_commands"], 1);
+    assert_eq!(
+        doc.cards
+            .iter()
+            .filter(|card| card.preview.as_deref() == Some("hello world"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn session_origin_uses_explicit_thread_metadata() {
+    use context_unfold::catalog::{Provider, session_metadata};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guardian.jsonl");
+    fs::write(&path,r#"{"type":"session_meta","payload":{"id":"guardian","thread_source":"guardian_review","parent_thread_id":"parent","source":{"subagent":{"other":"guardian"}}}}"#).unwrap();
+    let session = session_metadata(&path, Provider::Codex, true).unwrap();
+    assert_eq!(session.origin, "guardian_review");
+    assert_eq!(session.parent_id.as_deref(), Some("parent"));
+}
+
+#[test]
+fn harness_inventory_stays_separate_from_session_events_and_persists_capabilities() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("skills/alpha")).unwrap();
+    fs::write(
+        home.path().join("skills/alpha/SKILL.md"),
+        "---\nname: alpha\n---\nbody",
+    )
+    .unwrap();
+    fs::create_dir_all(
+        home.path()
+            .join("plugins/cache/market/example/1.0.0/skills/beta"),
+    )
+    .unwrap();
+    fs::write(
+        home.path()
+            .join("plugins/cache/market/example/1.0.0/skills/beta/SKILL.md"),
+        "---\nname: beta\n---\nbody",
+    )
+    .unwrap();
+    fs::write(
+        home.path()
+            .join("plugins/cache/market/example/1.0.0/.mcp.json"),
+        r#"{"mcpServers":{"plugin_srv":{"command":"ignored"}}}"#,
+    )
+    .unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"inv-test\",\"thread_source\":\"user\"}}\n",
+            "{\"type\":\"world_state\",\"payload\":{\"private\":\"ignored\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t1\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"check context\"}]}}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t1\"}}\n"
+        ),
+    )
+    .unwrap();
+    let session = session_metadata(&path, Provider::Codex, true).unwrap();
+    let doc = inspector::open(session, None, Some(home.path()), None).unwrap();
+    assert!(doc.diagnostics.is_empty());
+    let default_page = doc.page(None, "all", "", 0);
+    assert_eq!(default_page.stats.skills.count, 0);
+    assert!(default_page.capabilities.available_skills >= 2);
+    assert_eq!(default_page.capabilities.configured_mcp, 1);
+    assert!(
+        default_page
+            .cards
+            .iter()
+            .all(|card| card.group != "Current harness inventory")
+    );
+    assert!(default_page.cards.iter().any(|card| card.group == "Turn 1"));
+    assert_eq!(default_page.composition[0].category, "User prompts");
+    assert_eq!(default_page.composition[0].characters, 13);
+    assert_eq!(default_page.composition[0].tokens, None);
+
+    let turn_page = doc.page(None, "Turn 1", "", 0);
+    assert!(turn_page.capabilities.available_skills >= 2);
+    assert_eq!(turn_page.capabilities.configured_mcp, 1);
+
+    let available = doc.page(None, "all", "available_skills", 0);
+    assert!(available.total >= 2);
+    assert!(available.cards.iter().all(|card| card.kind == "skill"));
+}
+
+#[test]
+fn subagent_activity_links_child_without_duplicate_or_unlinked_spawn_branches() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spawns.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"parent\",\"thread_source\":\"user\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t1\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"spawn_agent\",\"arguments\":\"{}\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"{\\\"task_name\\\":\\\"/root/Avicenna\\\"}\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"SubAgentActivity\",\"id\":\"a1\",\"kind\":\"started\",\"agent_thread_id\":\"child-1\",\"agent_path\":\"/root/Avicenna\"}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"SubAgentActivity\",\"id\":\"a2\",\"kind\":\"completed\",\"agent_thread_id\":\"child-1\",\"agent_path\":\"/root/Avicenna\"}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t1\"}}\n"
+        ),
+    )
+    .unwrap();
+    let session = session_metadata(&path, Provider::Codex, true).unwrap();
+    let doc = inspector::open(session, None, None, None).unwrap();
+    let spawns: Vec<_> = doc.cards.iter().filter(|card| card.spawn).collect();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].child_id.as_deref(), Some("child-1"));
+    assert_eq!(spawns[0].label, "Subagent started · Avicenna");
+    let page = doc.page(None, "all", "", 0);
+    assert_eq!(page.stats.agents.count, 1);
+}
+
+#[test]
+fn copilot_cli_groups_user_prompt_with_multi_step_assistant_turns() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"session.start\",\"id\":\"s1\",\"timestamp\":\"2027-01-01T00:00:00Z\",\"data\":{\"sessionId\":\"cli-1\",\"startTime\":\"2027-01-01T00:00:00Z\",\"selectedModel\":\"gpt-5\"}}\n",
+            "{\"type\":\"user.message\",\"id\":\"u1\",\"data\":{\"turnId\":\"0\",\"content\":\"Explain token spend\"}}\n",
+            "{\"type\":\"assistant.turn_start\",\"id\":\"t0\",\"data\":{\"turnId\":\"0\"}}\n",
+            "{\"type\":\"assistant.message\",\"id\":\"m0\",\"data\":{\"turnId\":\"0\",\"content\":\"\"}}\n",
+            "{\"type\":\"tool.execution_start\",\"id\":\"tc1\",\"data\":{\"turnId\":\"0\",\"toolCallId\":\"c1\",\"toolName\":\"view\",\"arguments\":\"{}\"}}\n",
+            "{\"type\":\"tool.execution_complete\",\"id\":\"tr1\",\"data\":{\"turnId\":\"0\",\"toolCallId\":\"c1\",\"result\":{\"content\":\"ok\"}}}\n",
+            "{\"type\":\"session.usage_record\",\"id\":\"us0\",\"data\":{\"turnId\":\"0\",\"usage\":{\"serviceRequestId\":\"r1\",\"inputTokens\":1000,\"cacheReadTokens\":400,\"outputTokens\":50}}}\n",
+            "{\"type\":\"assistant.turn_start\",\"id\":\"t1\",\"data\":{\"turnId\":\"1\"}}\n",
+            "{\"type\":\"assistant.message\",\"id\":\"m1\",\"data\":{\"turnId\":\"1\",\"content\":\"Here is the breakdown.\"}}\n",
+            "{\"type\":\"session.usage_record\",\"id\":\"us1\",\"data\":{\"turnId\":\"1\",\"usage\":{\"serviceRequestId\":\"r2\",\"inputTokens\":1200,\"cacheReadTokens\":900,\"outputTokens\":80}}}\n"
+        ),
+    )
+    .unwrap();
+    let session = session_metadata(&path, Provider::CopilotCli, true).unwrap();
+    let doc = inspector::open(session, None, None, None).unwrap();
+    let page = doc.page(None, "all", "", 0);
+    assert_eq!(page.turn_summaries.len(), 1);
+    assert_eq!(
+        page.turn_summaries[0].prompt.as_deref(),
+        Some("Explain token spend")
+    );
+    assert_eq!(
+        page.turn_summaries[0].answer.as_deref(),
+        Some("Here is the breakdown.")
+    );
+    assert_eq!(page.turn_summaries[0].spend.requests, 2);
+    assert_eq!(page.turn_summaries[0].spend.input, Some(2200));
 }

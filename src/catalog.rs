@@ -70,6 +70,7 @@ pub struct Session {
     pub parent_id: Option<String>,
     pub coverage: &'static str,
     pub imported: bool,
+    pub origin: &'static str,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -92,12 +93,14 @@ struct MetadataPayload {
     timestamp: Option<String>,
     agent_nickname: Option<String>,
     parent_thread_id: Option<String>,
+    thread_source: Option<String>,
     source: Option<SourceVariant>,
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SourceVariant {
     Structured { subagent: Subagent },
+    Named(String),
     Other(serde::de::IgnoredAny),
 }
 #[derive(Deserialize)]
@@ -276,6 +279,7 @@ pub fn session_metadata(path: &Path, provider: Provider, imported: bool) -> io::
         parent_id: None,
         coverage: "partial",
         imported,
+        origin: "unknown",
     };
     match provider {
         Provider::Codex => {
@@ -284,6 +288,22 @@ pub fn session_metadata(path: &Path, provider: Provider, imported: bool) -> io::
             if record.kind != "session_meta" {
                 return Err(invalid("missing Codex session_meta record"));
             }
+            let origin = match record.payload.thread_source.as_deref() {
+                Some("guardian_review") => "guardian_review",
+                Some("subagent") => "subagent",
+                Some("user") => "user",
+                _ => match &record.payload.source {
+                    Some(SourceVariant::Structured { .. }) => "subagent",
+                    Some(SourceVariant::Named(name))
+                        if matches!(name.as_str(), "vscode" | "cli" | "exec")
+                            && record.payload.parent_thread_id.is_none() =>
+                    {
+                        "top_level"
+                    }
+                    _ => "unknown",
+                },
+            };
+            session.origin = origin;
             let spawn = match record.payload.source {
                 Some(SourceVariant::Structured { subagent }) => subagent.thread_spawn,
                 _ => None,
@@ -317,6 +337,7 @@ pub fn session_metadata(path: &Path, provider: Provider, imported: bool) -> io::
                 session.title = id;
             }
             session.workspace = record.data.context.and_then(|context| context.cwd);
+            session.origin = "top_level";
             set_timestamp(&mut session, record.data.start_time.or(record.timestamp));
         }
         Provider::VscodeChat => {
@@ -336,6 +357,7 @@ pub fn session_metadata(path: &Path, provider: Provider, imported: bool) -> io::
                 session.created_source = "session record";
             }
             session.coverage = "saved chat history";
+            session.origin = "chat";
         }
         Provider::ClaudeCode => {
             // Some transcripts begin with a queue/metadata entry; inspect only
@@ -369,6 +391,11 @@ pub fn session_metadata(path: &Path, provider: Provider, imported: bool) -> io::
                         id
                     };
                     session.workspace = record.cwd;
+                    session.origin = if record.is_sidechain {
+                        "subagent"
+                    } else {
+                        "top_level"
+                    };
                     found = true;
                     break;
                 }
@@ -399,6 +426,7 @@ pub fn session_metadata(path: &Path, provider: Provider, imported: bool) -> io::
             // Avoid opening arbitrary export content until selected.
             session.id = path.to_string_lossy().into_owned();
             session.coverage = "unverified export";
+            session.origin = "imported";
         }
         _ => {
             if matches!(
@@ -577,6 +605,7 @@ pub fn discover(sources: &[ApprovedSource], _workspaces: &[PathBuf]) -> Catalog 
                         parent_id: None,
                         coverage: "metadata unavailable · unverified record",
                         imported: false,
+                        origin: "unknown",
                     });
                 }
             }

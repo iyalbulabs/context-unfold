@@ -250,12 +250,31 @@ pub fn copilot_cli(session: Session, encoding: Option<String>) -> io::Result<Doc
             model = Some(value);
         }
         if record.kind == "assistant.turn_start" {
-            group = builder.turn(
-                data.turn_id.as_deref().unwrap_or(&id),
-                line,
-                record.timestamp,
-            );
+            if builder.turns.is_empty() {
+                group = builder.turn(
+                    data.turn_id.as_deref().unwrap_or(&id),
+                    line,
+                    record.timestamp,
+                );
+            } else if let Some(turn_id) = data.turn_id {
+                builder
+                    .turns
+                    .entry(turn_id)
+                    .or_insert_with(|| group.clone());
+            }
             return;
+        }
+        if record.kind == "user.message"
+            && data
+                .content
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        {
+            let turn_key = format!("user:{id}");
+            group = builder.turn(&turn_key, line, record.timestamp.clone());
+            if let Some(turn_id) = &data.turn_id {
+                builder.turns.insert(turn_id.clone(), group.clone());
+            }
         }
         let group = data
             .turn_id
@@ -265,7 +284,11 @@ pub fn copilot_cli(session: Session, encoding: Option<String>) -> io::Result<Doc
             .unwrap_or_else(|| group.clone());
         let mut card = match record.kind.as_str() {
             "user.message" | "assistant.message" => {
-                let Some(content) = data.content.as_deref() else {
+                let Some(content) = data
+                    .content
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                else {
                     return;
                 };
                 let mut card = builder.card(
