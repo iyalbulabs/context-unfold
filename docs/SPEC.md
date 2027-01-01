@@ -1,12 +1,12 @@
-# Context Observatory | Product & Architecture Specification
+# Context Unfold | Product & Architecture Specification
 
 **Product and architecture specification · v0.1 · 1 January 2027 · Draft for community review**
 
-Context Observatory is the working product name for this Iyalbu Labs project. The project is planned as a free, MIT-licensed, community-maintained tool with no contributor license agreement (CLA). It is not implemented yet.
+Context Unfold is an Iyalbu Labs project. The project is planned as a free, MIT-licensed, community-maintained tool with no contributor license agreement (CLA). It is not implemented yet.
 
 # 1. Executive summary
 
-Context Observatory is a passive, editor-independent context flight recorder for coding agents. It answers **what contributes to the context of an agent, from where, at which point, and with what evidence**. It exposes the startup baseline, the evolution of context at individual model-request boundaries, the relationships between instructions, skills, files, tools, and subagents, and the observable effects of changes or conflicting rules. It is designed for developers, maintainers, architects and teams using terminal, desktop, or IDE coding agents.
+Context Unfold is a passive, editor-independent context flight recorder for coding agents. It answers **what contributes to the context of an agent, from where, at which point, and with what evidence**. It exposes the startup baseline, the evolution of context at individual model-request boundaries, the relationships between instructions, skills, files, tools, and subagents, and the observable effects of changes or conflicting rules. It is designed for developers, maintainers, architects and teams using terminal, desktop, or IDE coding agents.
 
 The core experience is inspection, not optimization. The application never asks a model to explain its behavior or initiates model requests. It does not inject text, tools, skills, prompts, or instructions into any agent. All inspection is deterministic and local by default. The developer may use evidence to refine their configuration independently.
 
@@ -176,7 +176,7 @@ flowchart TD
 ## 10.1 Proposed repository layout
 
 ```text
-context-observatory/
+context-unfold/
   README.md
   LICENSE
   CONTRIBUTING.md
@@ -285,6 +285,6 @@ Publish code under MIT with no CLA. Repositories owned by an organization rather
 - What source windows/retention defaults balance privacy, usefulness and storage? Decide with community feedback.
 - Which tokenizer and graph UI library satisfy license and cross-platform constraints? Run offline benchmarks against known inputs.
 - Which canonical event fields map directly to OpenTelemetry GenAI versus a project-specific extension? Document version negotiation and loss of fidelity.
-- Final product name, publisher identity and first contributor issue scope.
+- Marketplace publisher identity and first contributor issue scope.
 
 **Definition of a successful first release:** an engineer can select an existing session without sending a model request, inspect the default startup configuration versus recorded initial context, trace a surprising contribution to its source event, understand the difference between configured and included items, inspect a policy/freshness candidate with cited evidence, compare two snapshots, and export a sanitized report. The tool explains observable state and clearly acknowledges gaps. That is the product.
