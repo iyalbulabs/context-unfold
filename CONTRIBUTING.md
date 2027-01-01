@@ -1,4 +1,4 @@
-# Contributing to Context Observatory
+# Contributing to Context Unfold
 
 Welcome! Iyalbu Labs builds free, open-source engineering tools. This project is currently at specification stage; early feedback and evidence are particularly valuable.
 
