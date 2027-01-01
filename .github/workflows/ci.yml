@@ -20,6 +20,9 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked
       - run: node --check web/app.js
+      - run: node --check vscode-extension/extension.js
+      - run: node --check vscode-extension/package.mjs
+      - run: node --test vscode-extension/backend.test.js
       - run: node tests/browser-smoke.mjs
         env:
           CHROME_NO_SANDBOX: "1"

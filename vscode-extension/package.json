@@ -1,0 +1,60 @@
+{
+  "name": "context-unfold",
+  "displayName": "Context Unfold",
+  "description": "Inspect local agent context evidence, turn by turn.",
+  "version": "0.1.0",
+  "publisher": "iyalbulabs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iyalbulabs/context-unfold.git"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "contextUnfold.open",
+        "title": "Context Unfold: Open Workspace"
+      },
+      {
+        "command": "contextUnfold.openSession",
+        "title": "Context Unfold: Open Session"
+      },
+      {
+        "command": "contextUnfold.demo",
+        "title": "Context Unfold: Open Demo"
+      }
+    ],
+    "configuration": {
+      "title": "Context Unfold",
+      "properties": {
+        "contextUnfold.codexHome": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional explicitly authorized Codex home directory. Leave empty to inspect workspace configuration only."
+        }
+      }
+    },
+    "menus": {
+      "editor/context": [
+        {
+          "command": "contextUnfold.openSession",
+          "when": "resourceExtname == .jsonl && isWorkspaceTrusted",
+          "group": "navigation"
+        }
+      ]
+    }
+  }
+}

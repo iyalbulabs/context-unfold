@@ -37,6 +37,18 @@ cargo run --locked -- session /path/to/session.jsonl
 
 Stop the server with Ctrl+C. The server binds to an ephemeral port on `127.0.0.1` and serves bundled assets. It has no cloud account, inference service, CDN or persistence layer.
 
+## VS Code extension
+
+The extension opens the same debugger in an editor tab. Build and install a local VSIX for your platform:
+
+```sh
+cargo build --release --locked
+node vscode-extension/package.mjs
+code --install-extension target/context-unfold-linux-x64.vsix
+```
+
+Use the Command Palette and select **Context Unfold: Open Demo**, **Open Workspace**, or **Open Session**. The demo uses bundled synthetic records. The example VSIX filename is for Linux x64; the packager prints the filename for the current platform.
+
 ## Evidence and coverage
 
 | Surface | Supported |

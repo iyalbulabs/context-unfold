@@ -15,7 +15,33 @@ function button(text, action, className) {
   element.addEventListener('click', action);
   return element;
 }
+const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
+const pending = new Map();
+let requestId = 0;
+if (vscode) {
+  window.addEventListener('message', event => {
+    const message = event.data;
+    if (message?.type !== 'contextUnfoldResponse') return;
+    const request = pending.get(message.id);
+    if (!request) return;
+    pending.delete(message.id);
+    clearTimeout(request.timer);
+    if (message.error) request.reject(new Error(message.error));
+    else request.resolve(message.data);
+  });
+}
 async function api(path) {
+  if (vscode) {
+    return new Promise((resolve, reject) => {
+      const id = ++requestId;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error('Local evidence request timed out.'));
+      }, 35000);
+      pending.set(id, { resolve, reject, timer });
+      vscode.postMessage({ type: 'contextUnfoldRequest', id, path });
+    });
+  }
   const response = await fetch(path, { headers: { 'x-context-unfold': 'local-ui' }, cache: 'no-store' });
   if (!response.ok) throw new Error('Could not load local evidence (' + response.status + ')');
   return response.json();
