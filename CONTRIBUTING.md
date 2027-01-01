@@ -17,3 +17,7 @@ Welcome! Iyalbu Labs builds free, open-source engineering tools. This project is
 
 ## Licensing
 Contributions are accepted under the repository's [MIT license](LICENSE). There is **no separate contributor license agreement (CLA)**. Submit only material that you have the rights to contribute under MIT. Third-party materials remain subject to their applicable licenses.
+
+## Branch protection
+
+Work in a fork and submit a focused pull request to main. Direct pushes to main are restricted to the administrator. Non-admin PRs require one approving review, resolved conversations, and stale approvals are dismissed after new commits. The administrator can bypass this during initial development. Force pushes and deletions are disabled in the branch rule.
