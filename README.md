@@ -1,4 +1,4 @@
-# Context Observatory
+# Context Unfold
 
 **An Iyalbu Labs project · specification v0.1 · pre-implementation**
 
