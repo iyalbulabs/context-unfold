@@ -407,6 +407,169 @@ pub fn discover(
     Ok(evidence)
 }
 
+/// Current provider-specific configuration. Only conventional files in the
+/// authorized workspace or known harness home are examined. Hook bodies and
+/// agent definitions are intentionally represented by metadata.
+pub fn provider_configuration(
+    provider: crate::catalog::Provider,
+    workspace: Option<&Path>,
+    codex_home: Option<&Path>,
+    evidence: &mut Evidence,
+    encoding: Option<&str>,
+) {
+    use crate::catalog::Provider;
+    let mut roots = Vec::new();
+    if let Some(workspace) = workspace {
+        roots.push((workspace.to_path_buf(), false));
+    }
+    if let (Some(codex_home), Some(home)) =
+        (codex_home, std::env::var_os("HOME").map(PathBuf::from))
+    {
+        let dir = match provider {
+            Provider::ClaudeCode => home.join(".claude"),
+            Provider::GeminiCli => home.join(".gemini"),
+            Provider::CopilotCli => home.join(".copilot"),
+            Provider::VscodeChat | Provider::Copilot => home.join(".config/Code/User"),
+            Provider::Codex => codex_home.to_path_buf(),
+            _ => return,
+        };
+        roots.push((dir, true));
+    }
+    for (root, global) in roots {
+        if !real_dir(&root) {
+            continue;
+        }
+        let (instruction, config_dir, agent_dir) = match provider {
+            Provider::ClaudeCode => ("CLAUDE.md", if global { "" } else { ".claude" }, "agents"),
+            Provider::GeminiCli => ("GEMINI.md", if global { "" } else { ".gemini" }, "agents"),
+            Provider::CopilotCli | Provider::VscodeChat | Provider::Copilot => (
+                if global {
+                    "copilot-instructions.md"
+                } else {
+                    ".github/copilot-instructions.md"
+                },
+                if global { "" } else { ".github" },
+                "agents",
+            ),
+            Provider::Codex => ("AGENTS.md", if global { "" } else { ".codex" }, "agents"),
+            _ => continue,
+        };
+        let before = evidence.items.len();
+        if provider != Provider::Codex {
+            let path = root.join(instruction);
+            if path.parent().is_some_and(real_dir) {
+                instructions(&root, &[instruction.into()], evidence, encoding);
+            }
+        }
+        let config_root = root.join(config_dir);
+        if real_dir(&config_root) {
+            let agents = config_root.join(agent_dir);
+            if let Some(entries) = real_dir(&agents)
+                .then(|| fs::read_dir(&agents).ok())
+                .flatten()
+            {
+                for file in entries.filter_map(Result::ok).take(256) {
+                    let path = file.path();
+                    if !file.file_type().is_ok_and(|ty| ty.is_file())
+                        || !matches!(
+                            path.extension().and_then(|ext| ext.to_str()),
+                            Some("md" | "toml")
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(name) = path.file_stem() {
+                        configured_item(
+                            evidence,
+                            &path,
+                            &root,
+                            name.to_string_lossy().trim_end_matches(".agent").to_owned(),
+                            Kind::Agent,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            #[derive(serde::Deserialize)]
+            struct HookConfig {
+                #[serde(default)]
+                hooks: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+            }
+            let configs = if provider == Provider::CopilotCli
+                || provider == Provider::VscodeChat
+                || provider == Provider::Copilot
+            {
+                vec!["hooks.json"]
+            } else {
+                vec!["settings.json", "settings.local.json", "hooks.json"]
+            };
+            let mut config_paths = configs
+                .into_iter()
+                .map(|name| config_root.join(name))
+                .collect::<Vec<_>>();
+            let hook_dir = config_root.join("hooks");
+            if let Some(entries) = real_dir(&hook_dir)
+                .then(|| fs::read_dir(&hook_dir).ok())
+                .flatten()
+            {
+                config_paths.extend(
+                    entries
+                        .filter_map(Result::ok)
+                        .take(256)
+                        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_file()))
+                        .map(|entry| entry.path())
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "json")),
+                );
+            }
+            for path in config_paths {
+                if let Some(config) = read_regular(&path)
+                    .ok()
+                    .flatten()
+                    .and_then(|text| serde_json::from_str::<HookConfig>(&text).ok())
+                {
+                    for event in config.hooks.keys() {
+                        configured_item(
+                            evidence,
+                            &path,
+                            &root,
+                            event.clone(),
+                            Kind::Hook,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            if !global
+                && (provider == Provider::CopilotCli
+                    || provider == Provider::VscodeChat
+                    || provider == Provider::Copilot)
+            {
+                let dirs = config_root.join("instructions");
+                if let Some(entries) = real_dir(&dirs).then(|| fs::read_dir(&dirs).ok()).flatten() {
+                    for entry in entries.filter_map(Result::ok).take(256) {
+                        let path = entry.path();
+                        if let Some(name) =
+                            path.file_name().and_then(|v| v.to_str()).filter(|name| {
+                                name.ends_with(".instructions.md")
+                                    && entry.file_type().is_ok_and(|ty| ty.is_file())
+                            })
+                        {
+                            instructions(&dirs, &[name.into()], evidence, encoding);
+                        }
+                    }
+                }
+            }
+        }
+        if global {
+            for (index, item) in evidence.items.iter_mut().enumerate().skip(before) {
+                item.id = format!("inventory:provider:{index}");
+            }
+        }
+    }
+}
+
 /// Explicit preview for a previously measured instruction. Refuse a changed
 /// file, and omit potentially sensitive lines before returning visible text.
 pub fn instruction_preview(item: &Item) -> io::Result<Option<String>> {

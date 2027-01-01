@@ -53,6 +53,7 @@ pub struct Card {
     pub status: Option<String>,
     pub ended: Option<String>,
     pub tool_references: Vec<String>,
+    pub prompt_share: Option<f64>,
     #[serde(skip)]
     detail: Option<String>,
     #[serde(skip)]
@@ -85,7 +86,8 @@ pub struct Page<'a> {
     pub cards: Vec<&'a Card>,
     pub stats: Stats,
     pub scopes: Vec<Scope>,
-    pub rail: Vec<RailItem>,
+    pub invocation_chips: Vec<InvocationChip>,
+    pub prompt_breakdowns: Vec<&'a Card>,
     pub total: usize,
     pub known_text_tokens: Option<u64>,
     pub estimated_text_tokens: Option<u64>,
@@ -101,11 +103,108 @@ pub struct Page<'a> {
     pub next: Option<usize>,
 }
 #[derive(Debug, Serialize)]
-pub struct RailItem {
-    pub label: String,
-    pub kind: String,
+pub struct InvocationReference {
+    pub id: String,
+    pub source: Source,
+    pub reference: Option<String>,
     pub state: String,
-    pub count: usize,
+    pub status: Option<String>,
+    pub group: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InvocationChip {
+    pub kind: String,
+    pub label: String,
+    pub invocations: usize,
+    pub reads: usize,
+    pub references: Vec<InvocationReference>,
+}
+
+/// Extract only explicit filename references in authorized tool arguments.
+fn referenced_context_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for word in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '='
+            )
+    }) {
+        let word = word.trim_matches(|c: char| matches!(c, ':' | '\\'));
+        let name = word.rsplit('/').next().unwrap_or(word);
+        if word.contains('/')
+            && (matches!(
+                name,
+                "SKILL.md"
+                    | "AGENTS.md"
+                    | "AGENTS.override.md"
+                    | "CLAUDE.md"
+                    | "GEMINI.md"
+                    | "copilot-instructions.md"
+            ) || name.ends_with(".instructions.md"))
+            && !paths.iter().any(|p| p == word)
+        {
+            paths.push(word.to_owned());
+        }
+    }
+    paths
+}
+
+fn invocation_chips(cards: &[&Card], children: &[summary::ChildSpend]) -> Vec<InvocationChip> {
+    let mut chips = std::collections::BTreeMap::<(String, String), InvocationChip>::new();
+    for card in cards {
+        let kind = match card.kind.as_str() {
+            "skill" | "instruction" | "hook" | "mcp_call" => card.kind.as_str(),
+            "agent"
+                if card.spawn
+                    || card.status.as_deref() == Some("started")
+                    || card.state == "configured" =>
+            {
+                "agent"
+            }
+            _ if card.spawn => "agent",
+            _ => continue,
+        };
+        let label = if kind == "agent" {
+            children
+                .iter()
+                .find(|child| Some(child.id.as_str()) == card.child_id.as_deref())
+                .map(|child| child.title.clone())
+                .unwrap_or_else(|| card.label.clone())
+        } else {
+            card.label.clone()
+        };
+        let chip = chips
+            .entry((kind.into(), label.clone()))
+            .or_insert_with(|| InvocationChip {
+                kind: kind.into(),
+                label,
+                invocations: 0,
+                reads: 0,
+                references: Vec::new(),
+            });
+        if card.state == "observed" || card.state == "included" {
+            match kind {
+                "skill" if card.status.as_deref() == Some("Invoked") => chip.invocations += 1,
+                "skill" => chip.reads += 1,
+                "instruction" if matches!(card.status.as_deref(), Some("Read" | "Updated")) => {
+                    chip.reads += 1
+                }
+                "instruction" => {}
+                _ => chip.invocations += 1,
+            }
+        }
+        chip.references.push(InvocationReference {
+            id: card.id.clone(),
+            source: card.source.clone(),
+            reference: card.reference.clone(),
+            state: card.state.clone(),
+            status: card.status.clone(),
+            group: card.group.clone(),
+        });
+    }
+    chips.into_values().collect()
 }
 
 pub struct Document {
@@ -123,6 +222,8 @@ fn name(kind: &Kind) -> &'static str {
     match kind {
         Kind::Instruction => "instruction",
         Kind::Skill => "skill",
+        Kind::Hook => "hook",
+        Kind::Agent => "agent",
         Kind::ToolDefinition => "tool_definition",
         Kind::Memory => "memory",
         Kind::File => "file",
@@ -174,6 +275,7 @@ fn empty_card(id: String, kind: &str, label: String, source: Source, group: Stri
         status: None,
         ended: None,
         tool_references: Vec::new(),
+        prompt_share: None,
         detail: None,
         item_index: None,
     }
@@ -285,6 +387,13 @@ fn attach_harness_inventory(
         }
         baseline.diagnostics.extend(inventory.diagnostics);
     }
+    baseline::provider_configuration(
+        doc.session.provider,
+        workspace,
+        home,
+        &mut baseline,
+        doc.encoding.as_deref(),
+    );
     if baseline.items.is_empty() {
         return doc;
     }
@@ -395,6 +504,13 @@ pub fn open(
         }
         baseline.diagnostics.extend(inventory.diagnostics);
     }
+    baseline::provider_configuration(
+        session.provider,
+        workspace,
+        home,
+        &mut baseline,
+        encoding.as_deref(),
+    );
     let mut cards = Vec::new();
     let mut inventory_cards = Vec::new();
     for (index, item) in baseline.items.iter().enumerate() {
@@ -467,6 +583,8 @@ pub fn open(
             cached: usage.cached_input_tokens,
             scope: if usage.coverage == "response" {
                 "Reported Codex response · request item set unknown"
+            } else if usage.coverage == "legacy_response" {
+                "Reported Codex legacy last response"
             } else {
                 "Trace usage event · request item set unknown"
             },
@@ -777,7 +895,6 @@ impl Document {
             title: "Selected session".into(),
         }];
         let mut seen = HashSet::new();
-        let mut rail = std::collections::BTreeMap::<(&str, &str, &str), usize>::new();
         for card in cards {
             if seen.insert(card.group.as_str()) {
                 scopes.push(Scope {
@@ -794,16 +911,24 @@ impl Document {
                 }
             }
         }
-        for card in &scoped {
-            if matches!(
-                card.kind.as_str(),
-                "skill" | "tool_call" | "tool_definition" | "mcp_call" | "command"
-            ) {
-                *rail
-                    .entry((&card.label, &card.kind, &card.state))
-                    .or_default() += 1;
-            }
-        }
+        let chip_cards = if scope == "all" && branch.is_none() {
+            cards.iter().collect::<Vec<_>>()
+        } else {
+            scoped.clone()
+        };
+        let invocation_chips = invocation_chips(
+            &chip_cards,
+            if branch.is_none() {
+                &self.child_spend
+            } else {
+                &[]
+            },
+        );
+        let prompt_breakdowns = scoped
+            .iter()
+            .copied()
+            .filter(|card| card.prompt_share.is_some())
+            .collect();
         let stats = stats(&scoped);
         let (spend, requests) = summary::spend(&scoped);
         let turn_summaries = summary::turns(cards);
@@ -882,15 +1007,8 @@ impl Document {
             cards: entries,
             stats,
             scopes,
-            rail: rail
-                .into_iter()
-                .map(|((label, kind, state), count)| RailItem {
-                    label: label.into(),
-                    kind: kind.into(),
-                    state: state.into(),
-                    count,
-                })
-                .collect(),
+            invocation_chips,
+            prompt_breakdowns,
             total,
             known_text_tokens,
             estimated_text_tokens,
@@ -902,7 +1020,15 @@ impl Document {
             composition,
             top_items,
             top_spikes,
-            child_spend: self.child_spend.clone(),
+            child_spend: if let Some(id) = branch {
+                self.child_spend
+                    .iter()
+                    .find(|child| child.id == id)
+                    .map(|child| child.children.clone())
+                    .unwrap_or_default()
+            } else {
+                self.child_spend.clone()
+            },
             next: (offset + PAGE_SIZE < total).then_some(offset + PAGE_SIZE),
         }
     }

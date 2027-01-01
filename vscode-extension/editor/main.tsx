@@ -9,9 +9,9 @@ type Measurement = { tokens: number | null; estimated_tokens: number | null; cha
 type Metric = { count: number; known_tokens: number | null; estimated_tokens: number | null; unknown: number };
 type Stats = Record<'instructions' | 'skills' | 'tool_calls' | 'agents' | 'turns', Metric>;
 type Session = { id: string; title: string; provider: string; path: string; workspace: string | null; coverage: string; created_ms: number | null; created_source: string; origin: string };
-type Card = { id: string; kind: string; label: string; state: string; source: { path: string; line: number | null }; reference: string | null; scope: string; timestamp: string | null; model: string | null; group: string; request: string | null; preview: string | null; measurement: Measurement | null; related: string[]; child_id: string | null; spawn: boolean; usage: { input: number | null; output: number | null; cached: number | null; scope: string } | null; status: string | null; ended: string | null; context_window: number | null; tool_references: string[] };
-type Spend = { requests: number; input: number | null; cached: number | null; fresh_input: number | null; output: number | null; first_input: number | null; peak_input: number | null; context_window: number | null; legacy_observations: number };
-type RequestSummary = { id: string; line: number | null; timestamp: string | null; model: string | null; input: number | null; cached: number | null; fresh_input: number | null; output: number | null; carried_input: number | null; window_delta: number | null };
+type Card = { id: string; kind: string; label: string; state: string; source: { path: string; line: number | null }; reference: string | null; scope: string; timestamp: string | null; model: string | null; group: string; request: string | null; preview: string | null; measurement: Measurement | null; related: string[]; child_id: string | null; spawn: boolean; usage: { input: number | null; output: number | null; cached: number | null; scope: string } | null; status: string | null; ended: string | null; context_window: number | null; tool_references: string[]; prompt_share: number | null };
+type Spend = { requests: number; input: number | null; reported_input_subtotal: number; reported_output_subtotal: number; input_records: number; output_records: number; cached: number | null; fresh_input: number | null; output: number | null; first_input: number | null; peak_input: number | null; context_window: number | null; legacy_observations: number };
+type RequestSummary = { id: string; scope: string; line: number | null; timestamp: string | null; model: string | null; input: number | null; cached: number | null; fresh_input: number | null; output: number | null; carried_input: number | null; window_delta: number | null };
 type StepItem = { id: string; kind: string; label: string; line: number | null; tokens: number | null; estimated: boolean; bytes: number; preview: string | null };
 type RequestStep = { index: number; request: RequestSummary; added_items: StepItem[] };
 type TurnSummary = { group: string; prompt: string | null; prompt_line: number | null; answer: string | null; started: string | null; ended: string | null; status: string | null; context_window: number | null; records: number; tools: number; commands: number; mcp: number; mcp_references: number; agents: number; spend: Spend; requests: RequestSummary[]; steps: RequestStep[] };
@@ -19,8 +19,11 @@ type Capabilities = { configured_instructions: number; available_skills: number;
 type Composition = { category: string; filter: string; items: number; characters: number; bytes: number; tokens: number | null; estimated_tokens: number | null; unknown: number };
 type HeavyItem = { id: string; kind: string; label: string; group: string; line: number | null; tokens: number; estimated: boolean; bytes: number; preview: string | null };
 type RequestSpike = { request_index: number; group: string; id: string; line: number | null; model: string | null; input: number; delta: number; fresh_input: number | null; cached: number | null; output: number | null; drivers: string[] };
-type ChildSpend = { id: string; title: string; turns: number; spend: Spend };
-type Page = { cards: Card[]; stats: Stats; scopes: { id: string; title: string }[]; rail: { label: string; kind: string; state: string; count: number }[]; total: number; known_text_tokens: number | null; estimated_text_tokens: number | null; unknown_text_items: number; spend: Spend; requests: RequestSummary[]; turn_summaries: TurnSummary[]; capabilities: Capabilities; composition: Composition[]; top_items: HeavyItem[]; top_spikes: RequestSpike[]; child_spend: ChildSpend[]; next: number | null };
+type SourceRef = { path: string; line: number | null };
+type ChildSpend = { id: string; title: string; turns: number; spend: Spend; source: SourceRef | null; children: ChildSpend[]; available: boolean; origin: string };
+type InvocationReference = { id: string; source: SourceRef; reference: string | null; state: string; status: string | null; group: string };
+type InvocationChip = { kind: string; label: string; invocations: number; reads: number; references: InvocationReference[] };
+type Page = { cards: Card[]; invocation_chips: InvocationChip[]; prompt_breakdowns: Card[]; stats: Stats; scopes: { id: string; title: string }[]; total: number; known_text_tokens: number | null; estimated_text_tokens: number | null; unknown_text_items: number; spend: Spend; requests: RequestSummary[]; turn_summaries: TurnSummary[]; capabilities: Capabilities; composition: Composition[]; top_items: HeavyItem[]; top_spikes: RequestSpike[]; child_spend: ChildSpend[]; next: number | null };
 type Capture = { session: Session; page: Page; diagnostics?: string[]; branch?: string; encoding?: string | null };
 
 interface FlameNode {
@@ -69,7 +72,7 @@ const compactNum = (value: number | null | undefined) => {
 };
 const formatBytes = (bytes: number) => bytes >= 1024 * 1024 ? (bytes / (1024 * 1024)).toFixed(1) + ' MB' : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : bytes + ' B';
 const originLabel = (origin: string) => ({ user: 'User session', guardian_review: 'Guardian review', subagent: 'Subagent session', top_level: 'Top-level session', chat: 'Saved chat', imported: 'Imported', unknown: 'Origin unknown', configuration: 'Workspace config' } as Record<string, string>)[origin] || 'Origin unknown';
-const kindName = (kind: string) => ({ instruction: 'Instruction', skill: 'Skill', tool_definition: 'Tool schema', tool_call: 'Tool call', tool_result: 'Tool result', message: 'Message', user_prompt: 'User prompt', assistant_message: 'Assistant', assistant_answer: 'Answer', command: 'Command', mcp_call: 'MCP call', agent: 'Subagent', request: 'Request', usage: 'Usage', compaction: 'Compaction', configuration: 'Config', memory: 'Memory', file: 'File', turn: 'Turn' } as Record<string, string>)[kind] || kind;
+const kindName = (kind: string) => ({ instruction: 'Instruction', skill: 'Skill', tool_definition: 'Tool schema', tool_call: 'Tool call', tool_result: 'Tool result', message: 'Message', user_prompt: 'User prompt', assistant_message: 'Assistant', assistant_answer: 'Answer', command: 'Command', mcp_call: 'MCP call', agent: 'Subagent', hook: 'Hook', context_category: 'Prompt category', request: 'Request', usage: 'Usage', compaction: 'Compaction', configuration: 'Config', memory: 'Memory', file: 'File', turn: 'Turn' } as Record<string, string>)[kind] || kind;
 
 function formatTime(value: string | null) {
   if (!value) return 'Time unavailable';
@@ -122,7 +125,7 @@ function buildSpendFlameTree(page: Page, includeSubagents: boolean): FlameNode |
     }
     if (r.output != null && r.output > 0) parts.push({id:r.id+':output',label:'Model output ('+compactNum(r.output)+')',shortLabel:'Output',value:r.output,tone:'output',
       subtitle:number(r.output)+' reported output tokens',turnGroup,requestId:r.id});
-    return {id:'req:'+r.id,label:'Response #'+index+' ('+compactNum(value)+')',shortLabel:'#'+index,value,tone:'tools',
+    return {id:'req:'+r.id,label:(r.scope==='Saved chat turn token totals'?'Saved turn #':'Response #')+index+' ('+compactNum(value)+')',shortLabel:'#'+index,value,tone:'tools',
       subtitle:(turnGroup?turnGroup+' · ':'')+'Input '+number(r.input)+' · Cached '+number(r.cached)+' · Uncached '+number(r.fresh_input)+' · Output '+number(r.output),
       detail:observed.length?'Events before usage record: '+observed.slice(0,4).map(item=>item.label).join(', '):undefined,
       turnGroup,requestId:r.id,children:parts};
@@ -137,24 +140,29 @@ function buildSpendFlameTree(page: Page, includeSubagents: boolean): FlameNode |
     });
     const value=children.reduce((sum,node)=>sum+node.value,0);
     if(value>0)turnNodes.push({id:'turn:'+turn.group,label:turn.group+' · '+(turn.prompt||'Prompt unavailable').slice(0,60)+' ('+compactNum(value)+')',shortLabel:turn.group,value,tone:'turn',
-      subtitle:'Reported input '+number(turn.spend.input)+' · reported output '+number(turn.spend.output)+' across '+turn.spend.requests+' responses',turnGroup:turn.group,children});
+      subtitle:'Reported input '+number(turn.spend.input)+' · reported output '+number(turn.spend.output)+' across '+turn.spend.requests+' usage records',turnGroup:turn.group,children});
   }
   const ungrouped=page.requests.filter(item=>!represented.has(item.id)).flatMap((item,index)=>{const node=requestNode(item,index+1);return node?[node]:[];});
   if(ungrouped.length)turnNodes.push({id:'ungrouped',label:'Responses outside recorded turns',shortLabel:'Ungrouped',value:ungrouped.reduce((sum,node)=>sum+node.value,0),tone:'turn',subtitle:'Provider-reported usage without an explicit user turn boundary',children:ungrouped});
   const parentTotal=turnNodes.reduce((sum,node)=>sum+node.value,0);
-  if(parentTotal<=0)return null;
+
   const partial=page.spend.input==null||page.spend.output==null;
   const parentNode:FlameNode={id:'parent-session',label:(partial?'Main session · reported subtotal':'Main session')+' ('+compactNum(parentTotal)+')',shortLabel:'Session',value:parentTotal,tone:'root',
     subtitle:'Reported input '+number(page.spend.input)+' + output '+number(page.spend.output)+'; cache is included in input',children:turnNodes};
   if(includeSubagents&&page.child_spend.length){
-    const children:FlameNode[]=page.child_spend.flatMap(child=>{
-      const value=recordedValue(child.spend.input,child.spend.output);
-      return value>0?[{id:'subagent:'+child.id,label:child.title+' ('+compactNum(value)+')',shortLabel:child.title,value,tone:'subagent' as const,subtitle:'Separate child session · reported input '+number(child.spend.input)+' · output '+number(child.spend.output)}]:[];
-    });
+    function branchNode(child: ChildSpend): FlameNode[] {
+      const own = child.spend.reported_input_subtotal + child.spend.reported_output_subtotal;
+      const descendants = child.children.flatMap(branchNode);
+      const value = own + descendants.reduce((sum, item) => sum + item.value, 0);
+      if (!value) return [];
+      const children: FlameNode[] = descendants.length && own ? [{id:'own:'+child.id,label:'Own session',value:own,tone:'subagent',subtitle:'Reported own-session token subtotal'}, ...descendants] : descendants;
+      return [{id:'subagent:'+child.id,label:child.title+' ('+compactNum(value)+')',shortLabel:child.title,value,tone:'subagent',subtitle:'Separate agent session and linked descendants',children:children.length?children:undefined}];
+    }
+    const children = page.child_spend.flatMap(branchNode);
     if(children.length)return {id:'root-all',label:'Reported parent + child token components',value:parentTotal+children.reduce((sum,node)=>sum+node.value,0),tone:'root',
-      subtitle:'Separate session requests combined; missing usage is excluded',children:[parentNode,...children]};
+      subtitle:'Separate session requests combined; missing usage is excluded',children:[...(parentTotal ? [parentNode] : []),...children]};
   }
-  return parentNode;
+  return parentTotal ? parentNode : null;
 }
 
 function buildContextFlameTree(page: Page): FlameNode | null {
@@ -282,7 +290,7 @@ function TokenFlameChart({
   }, [zoomTurn, lens]);
 
   if (!fullTree) {
-    return <div class="flame-card"><p class="muted">No token usage or measurable text items available in this record.</p></div>;
+    return <div class="flame-card"><p class="muted">No token data available for this view.</p><button onClick={()=>onLens(lens==='spend'?'window':'spend')}>{lens==='spend'?'View observable text':'View reported token spend'}</button></div>;
   }
   const tree: FlameNode = fullTree;
 
@@ -339,7 +347,7 @@ function TokenFlameChart({
             </label>
           )}
           <div class="lens-switch">
-            <button class={lens === 'spend' ? 'selected' : ''} disabled={!page.spend.requests && !page.turn_summaries.length} onClick={() => { onLens('spend'); setZoomNodeId(null); }}>
+            <button class={lens === 'spend' ? 'selected' : ''} disabled={!page.spend.requests && !page.child_spend.length} onClick={() => { onLens('spend'); setZoomNodeId(null); }}>
               Session Token Spend
             </button>
             <button class={lens === 'window' ? 'selected' : ''} onClick={() => { onLens('window'); setZoomNodeId(null); }}>
@@ -379,6 +387,9 @@ function TokenFlameChart({
         <div class="readout-sub">{inspected.subtitle}{inspected.detail ? ` · ${inspected.detail}` : ''}</div>
       </div>
 
+      <div class="flame-ruler" aria-label="Cumulative token position">
+        {[0, .25, .5, .75, 1].map(fraction => <span key={fraction} style={{left:`${fraction*100}%`}}>{compactNum(Math.round(activeRoot.value*fraction))}</span>)}
+      </div>
       <div class="flame-rows" onMouseLeave={() => setHovered(null)}>
         {rows.map((row, rIdx) => (
           <div class="flame-row" key={rIdx}>
@@ -436,7 +447,9 @@ function HeroKpiStrip({ page }: { page: Page }) {
   const cachePct = totalIn > 0 && s.cached != null ? ((cached / totalIn) * 100).toFixed(1) : null;
   const freshPct = totalIn > 0 && s.fresh_input != null ? ((fresh / totalIn) * 100).toFixed(1) : null;
   const winPct = s.peak_input != null && s.context_window ? Math.min(100, (s.peak_input / s.context_window) * 100) : null;
-  const subagentTotal = page.child_spend.reduce((acc, c) => acc + (c.spend.input || 0) + (c.spend.output || 0), 0);
+  const subtreeSubtotal = (children: ChildSpend[]): number => children.reduce((acc,c)=>acc+c.spend.reported_input_subtotal+c.spend.reported_output_subtotal+subtreeSubtotal(c.children),0);
+  const subagentTotal = subtreeSubtotal(page.child_spend);
+  const knownSubtotal = s.reported_input_subtotal+s.reported_output_subtotal;
 
   const barDenom = cached + fresh + totalOut;
 
@@ -444,11 +457,11 @@ function HeroKpiStrip({ page }: { page: Page }) {
     <section class="hero-strip">
       <div class="kpi-grid">
         <div class="kpi-card">
-          <small>Reported tokens processed</small>
-          <strong>{number(grandTotal)}</strong>
+          <small>{grandTotal==null?'Reported token subtotal':'Reported tokens processed'}</small>
+          <strong>{number(grandTotal??((s.input_records||s.output_records)?knownSubtotal:null))}</strong>
           <span>
-            {s.requests ? `${s.requests} model responses` : `${page.total} observable records`}
-            {subagentTotal > 0 ? ` · +${compactNum(subagentTotal)} in ${page.child_spend.length} subagents` : ''}
+            {s.requests ? `${s.requests} ${page.requests.some(r=>r.scope==='Saved chat turn token totals')?'saved turn totals':'model responses'}` : `${page.total} observable records`}
+            {subagentTotal > 0 ? ` · +${compactNum(subagentTotal)} linked child tokens` : ''}{grandTotal==null&&s.requests>0?` · ${s.input_records}/${s.requests} input, ${s.output_records}/${s.requests} output records`:''}
           </span>
         </div>
         <div class="kpi-card tone-text-cached">
@@ -459,7 +472,7 @@ function HeroKpiStrip({ page }: { page: Page }) {
         <div class="kpi-card tone-text-fresh">
           <small>Uncached input</small>
           <strong>{number(s.fresh_input)}</strong>
-          <span>{freshPct != null ? `${freshPct}% of reported input uncached` : s.first_input != null ? `Req #1 started at ${number(s.first_input)}` : 'Cache split unavailable'}</span>
+          <span>{freshPct != null ? `${freshPct}% of reported input uncached` : s.first_input != null ? `First recorded input ${number(s.first_input)}` : 'Cache split unavailable'}</span>
         </div>
         <div class="kpi-card tone-text-output">
           <small>Output &amp; Peak Context Window</small>
@@ -526,26 +539,7 @@ function SpendDiagnosticsGrid({
           ))}
         </div>
 
-        {page.child_spend.length > 0 && (
-          <div class="subagent-ledger">
-            <div class="panel-head">
-              <h3>Spawned Subagent Token Spend</h3>
-              <span class="muted">Separate child windows</span>
-            </div>
-            {page.child_spend.map(child => (
-              <div key={child.id} class="subagent-row">
-                <div>
-                  <strong>⑂ {child.title}</strong>
-                  <small>{child.turns} turns · {child.spend.requests} requests · Peak {compactNum(child.spend.peak_input)}</small>
-                </div>
-                <div class="subagent-nums">
-                  <strong>{compactNum((child.spend.input || 0) + (child.spend.output || 0))} tok</strong>
-                  <small>{compactNum(child.spend.cached)} cached · {compactNum(child.spend.output)} out</small>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+
       </div>
 
       <div class="diag-panel">
@@ -592,12 +586,7 @@ function SpendDiagnosticsGrid({
           </div>
         )}
 
-        <div class="capability-pills">
-          <button onClick={() => onOpenFilter('discovered_skills')}>Skills in catalog: <strong>{page.capabilities.discovered_skills}</strong></button>
-          <button onClick={() => onOpenFilter('observed_skills')}>Observed skill reads / activations: <strong>{page.capabilities.observed_skills}</strong></button>
-          <button onClick={() => onOpenFilter('available_skills', 'Current harness inventory')}>Global/disk skills: <strong>{page.capabilities.available_skills}</strong></button>
-          <button onClick={() => onOpenFilter('mcp_calls')}>MCP calls: <strong>{page.capabilities.observed_mcp}</strong></button>
-        </div>
+
       </div>
     </section>
   );
@@ -649,7 +638,7 @@ function TurnBackAndForthList({
                   {turn.spend.input != null && <span class="badge">{compactNum(turn.spend.input)} in · {compactNum(turn.spend.cached)} cached · {compactNum(turn.spend.output)} out</span>}
                   {turn.spend.peak_input != null && <span class="badge">Peak {number(turn.spend.peak_input)}</span>}
                 </div>
-                <span class="muted">{turn.status || 'Observed'} · {formatTime(turn.started)} · {turn.spend.requests} responses · {turn.tools} tool calls{turn.mcp ? ` · ${turn.mcp} MCP` : ''}{turn.agents ? ` · ${turn.agents} subagents` : ''}</span>
+                <span class="muted">{turn.status || 'Observed'} · {formatTime(turn.started)} · {turn.spend.requests} usage records · {turn.tools} tool calls{turn.mcp ? ` · ${turn.mcp} MCP` : ''}{turn.agents ? ` · ${turn.agents} subagents` : ''}</span>
               </div>
               <div class="turn-actions">
                 {!zoomTurn && page.turn_summaries.length > 1 && <button onClick={() => onZoomTurn(turn.group)}>Zoom flame</button>}
@@ -665,7 +654,7 @@ function TurnBackAndForthList({
             {turn.steps.length > 0 && (
               <details class="steps-details" open={defaultExpandSteps}>
                 <summary>
-                  Back-and-forth context loop ({turn.steps.length} model request{turn.steps.length === 1 ? '' : 's'}) — inspect recorded events and reported usage
+                  {turn.steps.some(s=>s.request.scope==='Saved chat turn token totals') ? 'Saved turn evidence and usage' : `Back-and-forth context loop (${turn.steps.length} model request${turn.steps.length===1?'':'s'})`}
                 </summary>
                 <div class="steps-list">
                   {turn.steps.map(step => {
@@ -705,7 +694,7 @@ function TurnBackAndForthList({
                         </div>
                         <div class="step-response">
                           <div class="resp-head">
-                            <strong>Response #{step.index}</strong>
+                            <strong>{r.scope==='Saved chat turn token totals'?'Saved turn totals':`Response #${step.index}`}</strong>
                             {delta != null && (
                               <span class={`resp-delta ${delta > 0 ? 'grow' : ''}`}>
                                 {delta >= 0 ? `+${compactNum(delta)}` : compactNum(delta)} Δ
@@ -837,10 +826,53 @@ function ChildBranch({ card, session, ancestry }: { card: Card; session: Session
   </div>;
 }
 
+function SavedPromptBreakdown({ page, onReference }: {page: Page; onReference:(card:Card)=>void}) {
+  if(!page.prompt_breakdowns.length)return null;
+  const groups = [...new Set(page.prompt_breakdowns.map(card=>card.group))];
+  return <section class="invocations-panel"><h2>Saved prompt composition</h2><p class="muted">Percentages recorded by the harness for each saved turn. Values may be rounded.</p>{groups.map((group,index)=>{const cards=page.prompt_breakdowns.filter(card=>card.group===group);return <details open={index===0} key={group}><summary>{group}</summary><div class="prompt-share-bar">{cards.map((card,i)=><button title={`${card.label}: ${card.prompt_share}% · line ${card.source.line}`} onClick={()=>onReference(card)} class={`tone-${['system','skills','messages','tools'][i%4]}`} style={{flexGrow:card.prompt_share??0}}>{(card.prompt_share??0)>8?`${card.prompt_share}%`:''}</button>)}</div><div class="prompt-share-labels">{cards.map((card,i)=><button onClick={()=>onReference(card)}><i class={`swatch tone-${['system','skills','messages','tools'][i%4]}`}/>{card.label} · {card.prompt_share}%</button>)}</div></details>})}</section>;
+}
+
+function InvocationChips({ page, onReference }: {page: Page; onReference: (ref: InvocationReference) => void}) {
+  const [selection, setSelection] = useState<InvocationChip | null>(null);
+  const groups = [['skill','Skills'],['instruction','Instructions'],['hook','Hooks'],['agent','Agents'],['mcp_call','MCP calls']];
+  return <section class="invocations-panel">
+    <h2>Session capabilities</h2>
+    {groups.map(([kind, title]) => {
+      const chips = page.invocation_chips.filter(c=>c.kind===kind).sort((a,b)=>(b.invocations+b.reads)-(a.invocations+a.reads)||a.label.localeCompare(b.label));
+      const active = chips.filter(c=>c.invocations||c.reads);
+      const other = chips.filter(c=>!c.invocations&&!c.reads);
+      const display = (chip: InvocationChip) => <button key={chip.label} class={'invocation-chip '+(selection===chip?'selected':'')} onClick={()=>setSelection(selection===chip?null:chip)} title={chip.references.map(r=>`${r.state} · ${r.source.path}:${r.source.line??'?'}`).slice(0,5).join('\n')}><span>{chip.label}</span><b title="Recorded invocations">{chip.invocations}×</b>{chip.reads>0&&<small>{chip.reads} {kind==='instruction'?'observed':'read'}</small>}<small>{chip.references.length} ref{chip.references.length===1?'':'s'}</small></button>;
+      return <div class="invocation-group" key={kind}><h3>{title} <small>{active.length} observed · {other.length} other</small></h3><div class="invocation-chips">{active.map(display)}</div>{other.length>0&&<details open={!active.length&&other.length<=4}><summary>{other.length} catalog / referenced / configured</summary><div class="invocation-chips">{other.map(display)}</div></details>}{!chips.length&&<span class="muted">No recorded evidence</span>}</div>;
+    })}
+    {!!selection&&<div class="invocation-reference-list"><div class="reference-heading"><strong>{selection.label} · {selection.invocations} invocations · {selection.reads} observed reads/updates</strong><button onClick={()=>setSelection(null)}>Close</button></div>{selection.references.map(ref=><button key={ref.id} class="reference-row" onClick={()=>onReference(ref)}><span>{ref.status||ref.state} · {ref.group}</span><small title={ref.source.path}>{ref.source.path.split(/[\\/]/).pop()}:{ref.source.line??'–'} {ref.reference&&` · ${ref.reference}`}</small></button>)}</div>}
+  </section>;
+}
+
+function AgentTreeRow({ child, parent, ancestry }: { child: ChildSpend; parent: Session; ancestry: string[] }) {
+  const [open,setOpen]=useState(false);
+  const [capture,setCapture]=useState<Capture>();
+  const [status,setStatus]=useState('');
+  async function toggle() {
+    setOpen(!open);
+    if (open||capture||status||!child.available||ancestry.includes(child.id)) return;
+    setStatus('Loading…');
+    try {
+      const result=await request<Capture & {unavailable?:boolean}>({operation:'child',path:parent.path,child:child.id});
+      if(result.unavailable)setStatus('Trace unavailable');else{setCapture(result);setStatus('');}
+    } catch(e){setStatus(String(e));}
+  }
+  const total=child.spend.input_records||child.spend.output_records?child.spend.reported_input_subtotal+child.spend.reported_output_subtotal:null;
+  return <li class="agent-tree-node"><button class="agent-tree-row" aria-expanded={open} onClick={toggle}><span class="agent-branch-dot"/><span>{open?'▾':'▸'}</span><strong>{child.title}</strong><small>{child.origin.replaceAll('_',' ')} · {child.turns} turns · {child.spend.requests} usage records</small><span class="agent-tokens">{number(total)} tokens</span></button>{open&&<div class="agent-branch-content">{child.source&&<p class="muted" title={child.source.path}>Source {child.source.path}:{child.source.line??'–'}</p>}{capture?<><InspectorView capture={capture} nested ancestry={[...ancestry,child.id]}/></>:<p class="muted">{status||'Child trace unavailable'}</p>}</div>}</li>;
+}
+function AgentTree({ capture, ancestry }: {capture: Capture; ancestry:string[]}) {
+  if (!capture.page.child_spend.length) return null;
+  return <section class="agent-tree"><h2>Agent invocation tree</h2><div class="agent-tree-root"><span class="agent-branch-dot"/><strong>{capture.session.title}</strong><small>{capture.page.child_spend.length} linked agent branches</small></div><ul>{capture.page.child_spend.map(child=><AgentTreeRow key={child.id} child={child} parent={capture.session} ancestry={ancestry}/>)}</ul></section>;
+}
+
 function InspectorView({ capture, nested = false, ancestry }: { capture: Capture; nested?: boolean; ancestry: string[] }) {
-  const hasSpend = (capture.page.spend.requests > 0 || capture.page.turn_summaries.length > 0);
+  const hasSpend = capture.page.spend.requests > 0 || capture.page.child_spend.length > 0;
   const [page, setPage] = useState(capture.page);
-  const [view, setView] = useState<'spend' | 'records'>(nested ? 'records' : 'spend');
+  const [view, setView] = useState<'spend' | 'records'>('spend');
   const [lens, setLens] = useState<'spend' | 'window'>(hasSpend ? 'spend' : 'window');
   const [zoomTurn, setZoomTurn] = useState<string | null>(null);
   const [highlightedReqId, setHighlightedReqId] = useState<string | null>(null);
@@ -850,7 +882,7 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
   const [filter, setFilter] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [rail, setRail] = useState(true);
+
   const sequence = useRef(0);
 
   useEffect(() => () => { sequence.current++; }, []);
@@ -913,6 +945,7 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
             <span>Created</span><span>{capture.session.created_ms == null ? 'Unknown' : new Date(capture.session.created_ms).toLocaleString() + ' · ' + capture.session.created_source}</span>
           </div>
         )}
+        {nested && <div class="view-tabs child-tabs"><button class={view==='spend'?'selected':''} onClick={()=>setView('spend')}>Token spend</button><button class={view==='records'?'selected':''} onClick={()=>void loadRecords('all','')}>Evidence</button></div>}
         {!nested && (
           <div class="nav-row">
             <div class="view-tabs">
@@ -920,7 +953,7 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
                 Where Tokens Are Spent
               </button>
               <button class={view === 'records' ? 'selected' : ''} onClick={() => void loadRecords('all', '')}>
-                Raw Evidence &amp; Skills ({capture.page.total})
+                Evidence ({capture.page.total})
               </button>
             </div>
             <label class="estimate-choice">
@@ -935,7 +968,7 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
         )}
       </header>
 
-      {view === 'spend' && !nested && (
+      {view === 'spend' && (
         <main class="spend-workspace">
           <HeroKpiStrip page={capture.page} />
           <TokenFlameChart
@@ -948,6 +981,9 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
             onSelectCard={id => setSelectedCardId(prev => prev === id ? null : id)}
             onOpenFilter={f => void loadRecords('all', f)}
           />
+          <SavedPromptBreakdown page={capture.page} onReference={card=>void loadRecords(card.group,'id:'+card.id)}/>
+          <AgentTree capture={capture} ancestry={ancestry} />
+          <InvocationChips page={capture.page} onReference={ref=>void loadRecords(ref.group, 'id:'+ref.id)} />
           <SpendDiagnosticsGrid
             page={capture.page}
             sessionPath={capture.session.path}
@@ -972,7 +1008,7 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
         </main>
       )}
 
-      {(view === 'records' || nested) && (
+      {view === 'records' && (
         <div class="records-workspace">
           <div class="records-toolbar-wrap">
             <StatRow stats={page.stats} capabilities={page.capabilities} filter={filter} onFilter={val => void loadRecords(scope, val)} />
@@ -980,11 +1016,10 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
               <label>Scope <select value={scope} onChange={e => void loadRecords(e.currentTarget.value, filter)}>{page.scopes.map(item => <option value={item.id}>{item.title}</option>)}</select></label>
               {filter && <button onClick={() => void loadRecords(scope === 'Current harness inventory' && filter === 'available_skills' ? 'all' : scope, '')}>Clear {filter.startsWith('id:') ? 'selected item' : filter.replaceAll('_', ' ')} ×</button>}
               <span class="muted">{page.cards.length} / {page.total} records</span>
-              {!nested && <button class="rail-toggle" onClick={() => setRail(!rail)}>{rail ? 'Hide skills / tools' : 'Show skills / tools'}</button>}
             </div>
           </div>
 
-          <div class={'timeline-body ' + (rail && !nested ? 'with-rail' : '')}>
+          <div class="timeline-body">
             <section class="sequence">
               {error && <p class="error">{error}</p>}
               {busy && !page.cards.length && <p class="muted">Loading evidence…</p>}
@@ -1004,18 +1039,7 @@ function InspectorView({ capture, nested = false, ancestry }: { capture: Capture
               ))}
               {page.next != null && <button class="load-more" disabled={busy} onClick={() => void loadRecords(scope, filter, page.next!)}>{busy ? 'Loading…' : 'Load next records'}</button>}
             </section>
-            {rail && !nested && (
-              <aside class="rail">
-                <h3>Skills &amp; tools</h3>
-                {!page.rail.length && <p class="muted">No evidence in scope.</p>}
-                {page.rail.map(item => (
-                  <button class={filter === item.label ? 'rail-item active' : 'rail-item'} onClick={() => void loadRecords(scope, filter === item.label ? '' : item.label)}>
-                    <span class="rail-name">{item.label}</span>
-                    <small>{item.state} · {kindName(item.kind)} · {item.count}</small>
-                  </button>
-                ))}
-              </aside>
-            )}
+
           </div>
         </div>
       )}

@@ -62,6 +62,105 @@ struct Worker {
 }
 
 impl Worker {
+    fn children(
+        &self,
+        document: &Document,
+        seen: &mut std::collections::HashSet<String>,
+        encoding: Option<&String>,
+        depth: usize,
+    ) -> Vec<inspector::ChildSpend> {
+        if depth >= 16 || seen.len() >= 128 {
+            return Vec::new();
+        }
+        let mut branches = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        for card in &document.cards {
+            if let Some(id) = card
+                .child_id
+                .as_ref()
+                .filter(|id| ids.insert((*id).clone()))
+            {
+                branches.push((id.clone(), Some(card.source.clone()), card.label.clone()));
+            }
+        }
+        // Older traces can have only the child's explicit parent metadata.
+        for candidate in &self.catalog.sessions {
+            if candidate.provider == document.session.provider
+                && candidate.parent_id.as_deref() == Some(document.session.id.as_str())
+                && ids.insert(candidate.id.clone())
+            {
+                branches.push((
+                    candidate.id.clone(),
+                    Some(crate::Source {
+                        path: candidate.path.to_string_lossy().into_owned(),
+                        line: Some(1),
+                    }),
+                    candidate.title.clone(),
+                ));
+            }
+        }
+        let mut results = Vec::new();
+        for (id, source, title) in branches {
+            if seen.len() >= 128 {
+                break;
+            }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(cards) = document.inline_children.get(&id) {
+                let refs = cards.iter().collect::<Vec<_>>();
+                results.push(inspector::ChildSpend {
+                    id,
+                    title,
+                    turns: cards.iter().filter(|c| c.kind == "turn").count(),
+                    spend: inspector::spend_cards(&refs),
+                    source,
+                    children: Vec::new(),
+                    available: true,
+                    origin: "subagent".into(),
+                });
+                continue;
+            }
+            let session = self.catalog.sessions.iter().find(|candidate| {
+                candidate.id == id
+                    && candidate.provider == document.session.provider
+                    && candidate.parent_id.as_deref() == Some(document.session.id.as_str())
+            });
+            if let Some((session, mut child)) = session.and_then(|session| {
+                inspector::open(session.clone(), None, None, encoding.cloned())
+                    .ok()
+                    .map(|child| (session, child))
+            }) {
+                let refs = child.cards.iter().collect::<Vec<_>>();
+                let spend = inspector::spend_cards(&refs);
+                let turns = child.cards.iter().filter(|c| c.kind == "turn").count();
+                child.child_spend = self.children(&child, seen, encoding, depth + 1);
+                results.push(inspector::ChildSpend {
+                    id,
+                    title: session.title.clone(),
+                    turns,
+                    spend,
+                    source,
+                    children: child.child_spend,
+                    available: true,
+                    origin: session.origin.into(),
+                });
+            } else {
+                results.push(inspector::ChildSpend {
+                    id,
+                    title,
+                    turns: 0,
+                    spend: Default::default(),
+                    source,
+                    children: Vec::new(),
+                    available: false,
+                    origin: "subagent".into(),
+                });
+            }
+        }
+        results
+    }
+
     fn handle(&mut self, operation: Operation) -> Result<Value, String> {
         match operation {
             Operation::Discover {
@@ -109,60 +208,8 @@ impl Worker {
                     encoding.clone(),
                 )
                 .map_err(|error| error.to_string())?;
-                // Summarize linked child subagent token spend without merging child cards into parent totals.
-                let mut seen_children = std::collections::HashSet::new();
-                for card in &document.cards {
-                    let Some(child_id) = card.child_id.as_deref() else {
-                        continue;
-                    };
-                    if !seen_children.insert(child_id.to_owned()) {
-                        continue;
-                    }
-                    if let Some(inline_cards) = document.inline_children.get(child_id) {
-                        let refs: Vec<_> = inline_cards.iter().collect();
-                        let spend = inspector::spend_cards(&refs);
-                        let title = inline_cards
-                            .first()
-                            .map(|c| c.label.clone())
-                            .unwrap_or_else(|| child_id.to_owned());
-                        document.child_spend.push(inspector::ChildSpend {
-                            id: child_id.to_owned(),
-                            title,
-                            turns: 0,
-                            spend,
-                        });
-                        continue;
-                    }
-                    let child_session = self
-                        .catalog
-                        .sessions
-                        .iter()
-                        .find(|candidate| {
-                            candidate.id == child_id
-                                && candidate.provider == document.session.provider
-                                && candidate.parent_id.as_deref()
-                                    == Some(document.session.id.as_str())
-                        })
-                        .cloned();
-                    if let Some(child_session) = child_session {
-                        if child_session.path != path {
-                            if let Ok(child_doc) =
-                                inspector::open(child_session, None, None, encoding.clone())
-                            {
-                                let (turns, spend) = {
-                                    let child_page = child_doc.page(None, "all", "", 0);
-                                    (child_page.stats.turns.count, child_page.spend)
-                                };
-                                document.child_spend.push(inspector::ChildSpend {
-                                    id: child_doc.session.id,
-                                    title: child_doc.session.title,
-                                    turns,
-                                    spend,
-                                });
-                            }
-                        }
-                    }
-                }
+                let mut seen = std::collections::HashSet::from([document.session.id.clone()]);
+                document.child_spend = self.children(&document, &mut seen, encoding.as_ref(), 0);
                 self.documents.clear();
                 let result = json!({"session":document.session,"diagnostics":document.diagnostics,"page":document.page(None,"all","",0)});
                 self.documents.insert(path, document);
@@ -244,8 +291,10 @@ impl Worker {
                     if self.documents.len() >= 32 {
                         return Err("Child capture limit reached".into());
                     }
-                    let doc = inspector::open(session, None, None, encoding)
+                    let mut doc = inspector::open(session, None, None, encoding.clone())
                         .map_err(|error| error.to_string())?;
+                    let mut seen = std::collections::HashSet::from([doc.session.id.clone()]);
+                    doc.child_spend = self.children(&doc, &mut seen, encoding.as_ref(), 0);
                     self.documents.insert(child_path.clone(), doc);
                 }
                 let doc = &self.documents[&child_path];

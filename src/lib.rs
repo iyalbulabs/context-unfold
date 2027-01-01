@@ -21,6 +21,8 @@ const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 pub enum Kind {
     Instruction,
     Skill,
+    Hook,
+    Agent,
     ToolDefinition,
     Memory,
     File,
@@ -509,7 +511,11 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                             .cached_input_tokens
                             .filter(|cached| *cached <= usage.input_tokens),
                         output_tokens: usage.output_tokens,
-                        coverage: "partial",
+                        coverage: if info.total_token_usage.is_some() {
+                            "legacy_response"
+                        } else {
+                            "partial"
+                        },
                     });
                 }
             }

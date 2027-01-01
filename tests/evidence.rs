@@ -658,3 +658,96 @@ fn spend_spikes_request_steps_and_offline_estimates_reconcile() {
     assert!(!page.top_spikes.is_empty());
     assert!(!page.top_items.is_empty());
 }
+
+#[test]
+fn older_chat_turn_usage_preserves_reported_totals_and_provenance() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old-chat.jsonl");
+    fs::write(&path, concat!(
+        "{\"kind\":0,\"v\":{\"sessionId\":\"chat\",\"creationDate\":1000,\"requests\":[]}}\n",
+        "{\"kind\":2,\"k\":[\"requests\"],\"v\":[{\"requestId\":\"r\",\"message\":{\"text\":\"First prompt\"},\"response\":[]}]}\n",
+        "{\"kind\":1,\"k\":[\"requests\",0,\"promptTokens\"],\"v\":100}\n",
+        "{\"kind\":1,\"k\":[\"requests\",0,\"promptTokens\"],\"v\":140}\n",
+        "{\"kind\":1,\"k\":[\"requests\",0,\"promptTokenDetails\"],\"v\":[{\"label\":\"Instructions\",\"category\":\"System\",\"percentageOfPrompt\":20}]}\n",
+        "{\"kind\":1,\"k\":[\"requests\",0,\"completionTokens\"],\"v\":12}\n"
+    )).unwrap();
+    let session = session_metadata(&path, Provider::VscodeChat, true).unwrap();
+    assert_eq!(session.title, "First prompt");
+    let doc = inspector::open(session, None, None, None).unwrap();
+    let page = doc.page(None, "all", "", 0);
+    assert_eq!(page.spend.input, Some(140));
+    assert_eq!(page.spend.output, Some(12));
+    assert_eq!(page.spend.peak_input, None);
+    assert_eq!(page.requests[0].scope, "Saved chat turn token totals");
+    assert!(
+        page.cards
+            .iter()
+            .any(|card| card.kind == "context_category" && card.source.line == Some(5))
+    );
+}
+
+#[test]
+fn cli_hook_and_skill_counts_use_distinct_invocations() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    fs::write(&path, concat!(
+        "{\"type\":\"session.start\",\"id\":\"s\",\"data\":{\"sessionId\":\"cli\"}}\n",
+        "{\"type\":\"user.message\",\"id\":\"u\",\"data\":{\"content\":\"inspect\"}}\n",
+        "{\"type\":\"hook.start\",\"id\":\"h1\",\"data\":{\"hookInvocationId\":\"hook1\",\"hookType\":\"preToolUse\"}}\n",
+        "{\"type\":\"hook.end\",\"id\":\"h2\",\"data\":{\"hookInvocationId\":\"hook1\",\"hookType\":\"preToolUse\",\"success\":true}}\n",
+        "{\"type\":\"skill.invoked\",\"id\":\"s1\",\"data\":{\"name\":\"example\",\"path\":\"/example/SKILL.md\"}}\n",
+        "{\"type\":\"skill.invoked\",\"id\":\"s2\",\"data\":{\"name\":\"example\",\"path\":\"/example/SKILL.md\"}}\n"
+    )).unwrap();
+    let session = session_metadata(&path, Provider::CopilotCli, true).unwrap();
+    let doc = inspector::open(session, None, None, None).unwrap();
+    let page = doc.page(None, "all", "", 0);
+    let hook = page
+        .invocation_chips
+        .iter()
+        .find(|chip| chip.kind == "hook")
+        .unwrap();
+    assert_eq!(hook.invocations, 1);
+    assert_eq!(hook.references[0].status.as_deref(), Some("Completed"));
+    let skill = page
+        .invocation_chips
+        .iter()
+        .find(|chip| chip.kind == "skill")
+        .unwrap();
+    assert_eq!(skill.invocations, 2);
+    assert_eq!(skill.references.len(), 2);
+}
+
+#[test]
+fn legacy_codex_usage_with_distinct_cumulative_totals_is_reported() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.jsonl");
+    fs::write(&path,concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"legacy\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":100,\"output_tokens\":5},\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":5}}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":100,\"output_tokens\":5},\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":5}}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":150,\"output_tokens\":6},\"total_token_usage\":{\"input_tokens\":250,\"output_tokens\":11}}}}\n"
+    )).unwrap();
+    let doc = inspector::open(
+        session_metadata(&path, Provider::Codex, true).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let page = doc.page(None, "all", "", 0);
+    assert_eq!(page.spend.input, Some(250));
+    assert_eq!(page.spend.requests, 2);
+}

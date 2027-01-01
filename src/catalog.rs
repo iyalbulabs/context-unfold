@@ -196,13 +196,14 @@ fn time_ms(time: std::time::SystemTime) -> Option<u64> {
 struct ChatTitlePatch {
     kind: u32,
     #[serde(default)]
-    k: Vec<String>,
+    k: Vec<serde_json::Value>,
     v: Box<serde_json::value::RawValue>,
 }
 
 fn chat_title(path: &Path) -> Option<String> {
     let mut reader = BufReader::new(fs::File::open(path).ok()?);
     let mut title = None;
+    let mut first_prompt = None;
     let mut consumed = 0;
     for _ in 0..64 {
         let mut line = Vec::new();
@@ -219,14 +220,58 @@ fn chat_title(path: &Path) -> Option<String> {
             break;
         }
         if let Ok(patch) = serde_json::from_slice::<ChatTitlePatch>(&line) {
-            if patch.kind == 1 && patch.k == ["customTitle"] {
+            if patch.kind == 1 && patch.k.len() == 1 && patch.k[0].as_str() == Some("customTitle") {
                 if let Ok(value) = serde_json::from_str::<String>(patch.v.get()) {
                     title = Some(value);
                 }
             }
+            if first_prompt.is_none() {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Prompt {
+                    message: Option<PromptMessage>,
+                    #[serde(default)]
+                    is_system_initiated: bool,
+                }
+                #[derive(Deserialize)]
+                struct PromptMessage {
+                    text: Option<String>,
+                }
+                #[derive(Deserialize)]
+                struct Snapshot {
+                    #[serde(default)]
+                    requests: Vec<Prompt>,
+                }
+                let requests = if patch.kind == 0 {
+                    serde_json::from_str::<Snapshot>(patch.v.get())
+                        .ok()
+                        .map(|value| value.requests)
+                } else if patch.k.len() == 1 && patch.k[0].as_str() == Some("requests") {
+                    serde_json::from_str::<Vec<Prompt>>(patch.v.get()).ok()
+                } else {
+                    None
+                };
+                if let Some(requests) = requests {
+                    first_prompt = requests
+                        .into_iter()
+                        .filter(|request| !request.is_system_initiated)
+                        .filter_map(|request| request.message?.text)
+                        .find(|text| !text.trim().is_empty())
+                        .map(|text| {
+                            crate::baseline::redact(&text)
+                                .0
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .chars()
+                                .take(70)
+                                .collect::<String>()
+                        });
+                }
+            }
         }
     }
-    title
+    title.or(first_prompt)
 }
 
 fn first_record(path: &Path) -> io::Result<Vec<u8>> {
@@ -386,7 +431,8 @@ pub fn session_metadata(path: &Path, provider: Provider, imported: bool) -> io::
                 }
                 if let Some(id) = record.session_id {
                     session.id = if record.is_sidechain {
-                        record.agent_id.unwrap_or(id)
+                        session.parent_id = Some(id.clone());
+                        record.agent_id.unwrap_or_else(|| session.id.clone())
                     } else {
                         id
                     };

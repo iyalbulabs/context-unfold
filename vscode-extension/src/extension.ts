@@ -50,9 +50,10 @@ class SessionTree implements vscode.TreeDataProvider<Node> {
     }
     if (node.type === 'provider') {
       const all = this.catalog.sessions.filter(session => session.provider === node.provider);
-      const matches = this.hideBackground ? all.filter(session => !this.isBackground(session)) : all;
+      const roots = all.filter(session => !session.parent_id && session.origin !== 'subagent');
+      const matches = this.hideBackground ? roots.filter(session => !this.isBackground(session)) : roots;
       if (matches.length) return matches.map(session => ({ type: 'session', session }));
-      if (all.length && this.hideBackground) return [{ type: 'notice', label: `${all.length} background subagent/review sessions hidden` }];
+      if (all.length) return [{ type: 'notice', label: 'No top-level sessions; child traces require their parent record' }];
       return [{ type: 'notice', label: this.harnesses.find(harness => harness.provider === node.provider)?.detail || 'No records found' }];
     }
     return [];
@@ -64,24 +65,9 @@ class SessionTree implements vscode.TreeDataProvider<Node> {
       const item = new vscode.TreeItem(labels[node.provider], node.provider === 'codex' ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed);
       item.id = 'harness:' + node.provider;
       const all = this.catalog.sessions.filter(session => session.provider === node.provider);
-      const subagents = all.filter(session => session.origin === 'subagent').length;
-      const reviews = all.filter(session => session.origin === 'guardian_review').length;
-      const primary = all.length - subagents - reviews;
-      const users = all.filter(session => session.origin === 'user').length;
-      const other = primary-users;
-      if (subagents || reviews) {
-        if (this.hideBackground) {
-          item.description = `${primary} top-level (${subagents + reviews} hidden)`;
-        } else {
-          const parts = [`${users} user`];
-          if(other) parts.push(`${other} other`);
-          if (subagents) parts.push(`${subagents} subagent`);
-          if (reviews) parts.push(`${reviews} review`);
-          item.description = parts.join(' · ');
-        }
-      } else {
-        item.description = `${all.length} session${all.length === 1 ? '' : 's'}`;
-      }
+      const children = all.filter(session => session.parent_id || session.origin === 'subagent').length;
+      const roots = all.length - children;
+      item.description = `${roots} sessions${children ? ` · ${children} child traces` : ''}`;
       item.tooltip = (harness?.detail || 'Imported evidence') + (harness?.roots.length ? '\n' + harness.roots.join('\n') : '');
       item.iconPath = new vscode.ThemeIcon('terminal');
       return item;

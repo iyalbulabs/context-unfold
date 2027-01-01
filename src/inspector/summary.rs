@@ -7,6 +7,10 @@ use super::*;
 pub struct Spend {
     pub requests: usize,
     pub input: Option<u64>,
+    pub reported_input_subtotal: u64,
+    pub reported_output_subtotal: u64,
+    pub input_records: usize,
+    pub output_records: usize,
     pub cached: Option<u64>,
     pub fresh_input: Option<u64>,
     pub output: Option<u64>,
@@ -19,6 +23,7 @@ pub struct Spend {
 #[derive(Debug, Serialize, Clone)]
 pub struct RequestSummary {
     pub id: String,
+    pub scope: &'static str,
     pub line: Option<usize>,
     pub timestamp: Option<String>,
     pub model: Option<String>,
@@ -131,6 +136,10 @@ pub struct ChildSpend {
     pub title: String,
     pub turns: usize,
     pub spend: Spend,
+    pub source: Option<Source>,
+    pub children: Vec<ChildSpend>,
+    pub available: bool,
+    pub origin: String,
 }
 
 fn canonical(usage: &Usage) -> bool {
@@ -139,7 +148,8 @@ fn canonical(usage: &Usage) -> bool {
         || usage.scope == "Recorded model request span"
         || usage.scope == "Reported Claude input plus cache read/write components"
         || usage.scope == "Gemini recorded message usage"
-        || usage.scope == "Saved chat history · input context not captured"
+        || usage.scope == "Saved chat turn token totals"
+        || usage.scope == "Reported Codex legacy last response"
 }
 
 fn sum_known(values: &[Option<u64>]) -> Option<u64> {
@@ -195,12 +205,14 @@ pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
             (Some(_), None) => None,
             _ => None,
         };
-        let carried_input = prev_input;
+        let window_delta = window_delta.filter(|_| usage.scope != "Saved chat turn token totals");
+        let carried_input = prev_input.filter(|_| usage.scope != "Saved chat turn token totals");
         if usage.input.is_some() {
             prev_input = usage.input;
         }
         requests.push(RequestSummary {
             id: card.id.clone(),
+            scope: usage.scope,
             line: card.source.line,
             timestamp: card.timestamp.clone(),
             model: card.model.clone(),
@@ -219,20 +231,31 @@ pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
     let cached: Vec<_> = requests.iter().map(|r| r.cached).collect();
     let fresh: Vec<_> = requests.iter().map(|r| r.fresh_input).collect();
     let output: Vec<_> = requests.iter().map(|r| r.output).collect();
-    let first_input = requests.iter().find_map(|r| r.input);
+    let first_input = requests
+        .iter()
+        .filter(|r| r.scope != "Saved chat turn token totals")
+        .find_map(|r| r.input);
     let peak_request = cards
         .iter()
-        .filter(|card| card.usage.as_ref().is_some_and(canonical))
+        .filter(|card| {
+            card.usage
+                .as_ref()
+                .is_some_and(|u| canonical(u) && u.scope != "Saved chat turn token totals")
+        })
         .filter_map(|card| Some((card.usage.as_ref()?.input?, card.context_window)))
         .max_by_key(|(input, _)| *input);
     let result = Spend {
         requests: requests.len(),
         input: sum_known(&input),
+        reported_input_subtotal: input.iter().flatten().copied().sum(),
+        reported_output_subtotal: output.iter().flatten().copied().sum(),
+        input_records: input.iter().flatten().count(),
+        output_records: output.iter().flatten().count(),
         cached: sum_known(&cached),
         fresh_input: sum_known(&fresh),
         output: sum_known(&output),
         first_input,
-        peak_input: input.into_iter().flatten().max(),
+        peak_input: peak_request.map(|(input, _)| input),
         context_window: peak_request.and_then(|(_, capacity)| capacity),
         legacy_observations: legacy,
     };
@@ -343,7 +366,11 @@ pub fn turns(cards: &[Card]) -> Vec<TurnSummary> {
             }
             let (spend, mut requests) = spend(&items);
             if let Some(first) = requests.first_mut() {
-                if let (Some(curr), Some(prev)) = (first.input, prev_session_input) {
+                if let Some((curr, prev)) = first
+                    .input
+                    .zip(prev_session_input)
+                    .filter(|_| first.scope != "Saved chat turn token totals")
+                {
                     first.carried_input = Some(prev);
                     first.window_delta = Some(curr as i64 - prev as i64);
                 }

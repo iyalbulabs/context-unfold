@@ -87,3 +87,27 @@ test('large fixture exposes bounded incremental pages and deterministic totals',
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+test('metadata-linked child and grandchild are available within the parent even without spawn records', async () => {
+  const fs = require('node:fs/promises');
+  const os = require('node:os');
+  const directory = await fs.mkdtemp(join(os.tmpdir(), 'context-unfold-tree-'));
+  const root = resolve(__dirname, '../..');
+  const worker = new WorkerClient(process.env.CONTEXT_UNFOLD_BIN || join(root, 'target', 'debug', 'context-unfold'));
+  try {
+    const sessions = [['parent', null], ['child', 'parent'], ['grandchild', 'child']];
+    const sources = [];
+    for (const [id, parent] of sessions) {
+      const path = join(directory, id + '.jsonl');
+      await fs.writeFile(path, JSON.stringify({type:'session_meta',payload:{id,thread_source:parent?'subagent':'user',parent_thread_id:parent}})+'\n');
+      sources.push({provider:'codex',path,directory:false});
+    }
+    await worker.request({operation:'discover',sources,workspaces:[]});
+    const parent = await worker.request({operation:'open',path:sources[0].path});
+    assert.equal(parent.page.child_spend[0].id,'child');
+    assert.equal(parent.page.child_spend[0].children[0].id,'grandchild');
+    const child = await worker.request({operation:'child',path:sources[0].path,child:'child'});
+    assert.equal(child.page.child_spend[0].id,'grandchild');
+    assert.equal((await worker.request({operation:'child',path:sources[0].path,child:'grandchild'})).unavailable,true);
+  } finally { worker.dispose(); await fs.rm(directory,{recursive:true,force:true}); }
+});

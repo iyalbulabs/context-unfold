@@ -4,7 +4,7 @@
 
 Context Unfold is a free, MIT-licensed, local-first context session inspector by Iyalbu Labs. It automatically discovers session metadata in known local agent stores and reads selected session evidence and current workspace configuration without starting coding agents or making model requests.
 
-The VS Code-first flow is **native VS Code session sidebar → reusable editor → chronological evidence cards**. The editor shows scoped counts and known text token subtotals, with inline child-agent branches and a compact skills/tool rail. See the [v0.3 specification](docs/SPEC.md).
+The VS Code-first flow is **native harness session sidebar → token profiler → chronological evidence cards**. The editor shows reported token spend with a cumulative token-scale flame chart, an expandable agent invocation tree, and capability chips with invocation counts and evidence references. See the [specification](docs/SPEC.md).
 
 ## Install locally
 
@@ -17,12 +17,12 @@ npm ci
 npm run build
 npm run package
 cd ..
-code --install-extension target/context-unfold-linux-x64-v0.6.0.vsix --force
+code --install-extension target/context-unfold-linux-x64-v0.7.0.vsix --force
 ```
 
 The Linux x64 filename is an example; the packaging command prints the platform-specific VSIX location.
 
-In VS Code, select the **Context Unfold** Activity Bar icon. Each detected **Agent harness** appears as a top-level group with its sessions ordered by recorded creation time descending and labeled by origin (`User`, `Subagent`, `Guardian review`, `Saved chat`). Use the filter button in the Sessions view header to toggle background subagent and guardian-review threads. You can move this view using VS Code's standard Secondary Sidebar controls.
+In VS Code, select the **Context Unfold** Activity Bar icon. Each detected **Agent harness** appears as a top-level group with its sessions ordered by recorded creation time descending and labeled by origin. Linked subagents and guardian review traces appear inside their parent session. The filter button controls standalone background records. You can move this view using VS Code's standard Secondary Sidebar controls.
 
 - **Refresh Sessions** rescans known roots and imported files.
 - **Add Session File** imports additional local evidence.

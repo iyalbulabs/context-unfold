@@ -281,30 +281,55 @@ impl Projector {
         time: Option<String>,
         completed_read_command: bool,
     ) {
-        if !command_text.contains("SKILL.md") {
-            return;
-        }
-        let matches: Vec<_> = self
+        let mut matches: Vec<_> = self
             .catalog_skills
             .iter()
             .filter(|(_, path)| command_text.contains(path.as_str()))
             .cloned()
             .collect();
+        for path in super::referenced_context_paths(command_text) {
+            if !path.ends_with("SKILL.md") || matches.iter().any(|(_, known)| known == &path) {
+                continue;
+            }
+            if let Some(name) = Path::new(&path).parent().and_then(Path::file_name) {
+                matches.push((name.to_string_lossy().into_owned(), path));
+            }
+        }
+        for (index, path) in super::referenced_context_paths(command_text)
+            .into_iter()
+            .filter(|path| !path.ends_with("SKILL.md"))
+            .enumerate()
+        {
+            let mut card = self.card(
+                line,
+                "instruction",
+                path.rsplit('/').next().unwrap_or(&path).into(),
+                time.clone(),
+            );
+            card.id = format!("event:{line}:instruction:{index}");
+            card.reference = Some(path);
+            card.state = if completed_read_command {
+                "observed"
+            } else {
+                "referenced"
+            }
+            .into();
+            card.status = completed_read_command.then(|| "Read".into());
+            self.extra.push(card);
+        }
         for (idx, (name, resolved)) in matches.into_iter().enumerate() {
             let state = if completed_read_command {
                 "observed"
             } else {
                 "referenced"
             };
-            if !self
-                .seen
-                .insert(format!("skill:{state}:{}:{resolved}", self.current_group))
-            {
+            if !self.seen.insert(format!("skill:{state}:{line}:{resolved}")) {
                 continue;
             }
             let mut card = self.card(line, "skill", name, time.clone());
             card.id = format!("event:{line}:skill_{state}:{idx}");
             card.state = state.into();
+            card.status = completed_read_command.then(|| "Read".into());
             card.reference = Some(resolved);
             card.preview = Some(if completed_read_command {
                 "Successful recorded read command references this SKILL.md; loaded text and model inclusion are unverified".into()
