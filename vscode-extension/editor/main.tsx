@@ -12,7 +12,7 @@ type Card = { id: string; kind: string; label: string; state: string; source: { 
 type Spend = {requests:number;input:number|null;cached:number|null;fresh_input:number|null;output:number|null;peak_input:number|null;context_window:number|null;legacy_observations:number};
 type RequestSummary = {id:string;line:number|null;timestamp:string|null;model:string|null;input:number|null;cached:number|null;fresh_input:number|null;output:number|null};
 type TurnSummary = {group:string;prompt:string|null;prompt_line:number|null;answer:string|null;started:string|null;ended:string|null;status:string|null;context_window:number|null;records:number;tools:number;commands:number;mcp:number;mcp_references:number;agents:number;spend:Spend;requests:RequestSummary[]};
-type Capabilities = {configured_instructions:number;available_skills:number;observed_skills:number;discovered_tools:number;configured_mcp:number;observed_mcp:number;mcp_references:number;executed_commands:number;agent_branches:number};
+type Capabilities = {configured_instructions:number;available_skills:number;discovered_skills:number;observed_skills:number;discovered_tools:number;configured_mcp:number;observed_mcp:number;mcp_references:number;executed_commands:number;agent_branches:number};
 type Composition = {category:string;items:number;characters:number;bytes:number;tokens:number|null;unknown:number};
 type Page = { cards: Card[]; stats: Stats; scopes: { id: string; title: string }[]; rail: { label: string; kind: string; state: string; count: number }[]; total: number; known_text_tokens: number | null; unknown_text_items: number; spend:Spend;turn_summaries:TurnSummary[];capabilities:Capabilities;composition:Composition[]; next: number | null };
 type Capture = { session: Session; page: Page; diagnostics?: string[]; branch?: string; encoding?:string|null };
@@ -46,14 +46,19 @@ function formatTime(value: string | null) {
   return Number.isNaN(date.valueOf()) ? value : date.toLocaleString();
 }
 
-function StatRow({ stats, availableSkills, filter, onFilter }: { stats: Stats; availableSkills: number; filter: string; onFilter: (filter: string) => void }) {
+function StatRow({ stats, capabilities, filter, onFilter }: { stats: Stats; capabilities: Capabilities; filter: string; onFilter: (filter: string) => void }) {
   const categories: [keyof Stats, string][] = [['instructions', 'Instructions'], ['skills', 'Skills'], ['tool_calls', 'Tool calls'], ['agents', 'Agents'], ['turns', 'Turns']];
+  const availableSkills = capabilities.available_skills;
   return <div class="stats">{categories.map(([key, label]) => {
     const metric = stats[key];
     const targetFilter = key === 'skills' && metric.count === 0 && availableSkills > 0 ? 'available_skills' : key;
-    const active = filter === key || (key === 'skills' && filter === 'available_skills');
-    const note = key === 'skills' && availableSkills > 0
-      ? (metric.count ? `${availableSkills} available locally` : `${availableSkills} available locally · 0 observed`)
+    const active = filter === key || (key === 'skills' && ['available_skills', 'discovered_skills', 'observed_skills'].includes(filter));
+    const note = key === 'skills'
+      ? (capabilities.discovered_skills > 0 || capabilities.observed_skills > 0
+          ? `${capabilities.discovered_skills} in session catalog · ${capabilities.observed_skills} activated`
+          : availableSkills > 0
+            ? `${availableSkills} installed globally · catalog not logged`
+            : 'No evidenced items')
       : (metric.unknown ? metric.unknown + ' unknown' : metric.count ? 'Known records' : 'No evidenced items');
     return <button class={'stat ' + (active ? 'active' : '')} aria-pressed={active} onClick={() => onFilter(active ? '' : targetFilter)}>
       <span class="stat-label">{label}</span><strong>{number(metric.count)}</strong>
@@ -95,7 +100,7 @@ function ContextCard({ card, session, branch, onJump, ancestry }: { card: Card; 
     {!!card.related.length && <div class="links">{card.related.map(id => <button onClick={() => onJump(id)}>↔ Related event</button>)}</div>}
     {expanded && <div class="details">
       <dl><div><dt>Source</dt><dd>{card.source.path}{card.source.line ? ':' + card.source.line : ''}{card.reference && <><br/>{card.reference}</>}</dd></div>
-      <div><dt>Scope</dt><dd>{card.scope}</dd></div><div><dt>Reason</dt><dd>{['configured','available'].includes(card.state) ? 'Current local capability; historical request inclusion unknown' : 'Observed record; loading trigger and request inclusion unknown unless explicitly evidenced'}</dd></div>
+      <div><dt>Scope</dt><dd>{card.scope}</dd></div><div><dt>Reason</dt><dd>{['configured','available'].includes(card.state) ? 'Installed local capability; historical request inclusion unknown unless listed in session catalog' : card.kind === 'skill' && card.state === 'discovered' ? 'Skill descriptor injected into session <skills_instructions> catalog (considered by model; full SKILL.md body loaded only when activated)' : card.kind === 'skill' && card.state === 'observed' ? 'Observed SKILL.md read / activation during session turn' : 'Observed record; loading trigger and request inclusion unknown unless explicitly evidenced'}</dd></div>
       <div><dt>Model / tokenizer</dt><dd>{card.model || 'Unknown'} · {card.measurement?.tokenizer || 'Unknown'}</dd></div>
       <div><dt>Characters / bytes</dt><dd>{number(card.measurement?.characters)} / {number(card.measurement?.bytes)}</dd></div></dl>
       {error ? <div class="muted">{error}</div> : text === undefined ? <div class="muted">Loading source…</div> : text === null ? <div class="muted">Authorized text unavailable</div> : <pre>{text}</pre>}
@@ -203,8 +208,13 @@ function ContextComposition({page,scope,encoding,onScope,onFilter,onEstimate}:{p
   const hasChars = page.composition.some(item => item.characters > 0);
   const needsTokenizer = page.known_text_tokens == null && hasChars;
   const categories:[string,string,number,string?][]=[
-    ['available_skills','Available local skills',c.available_skills,'Current harness inventory'],['observed_skills','Observed skill activations',c.observed_skills],
-    ['instructions','Current configured instructions',c.configured_instructions],['mcp_calls','Observed MCP invocations',c.observed_mcp],['commands','Observed command executions',c.executed_commands],['agents','Observed child branches',c.agent_branches],
+    ['discovered_skills','Skills in session catalog (considered)',c.discovered_skills],
+    ['observed_skills','Observed skill activations (SKILL.md read)',c.observed_skills],
+    ['available_skills','Installed global & plugin skills on disk',c.available_skills,'Current harness inventory'],
+    ['instructions','Current configured instructions',c.configured_instructions],
+    ['mcp_calls','Observed MCP invocations',c.observed_mcp],
+    ['commands','Observed command executions',c.executed_commands],
+    ['agents','Observed child branches',c.agent_branches],
   ];
   return <section class="overview">
     <div class="overview-title"><h2>What makes up the context window</h2><label>Scope <select value={scope} onChange={event=>onScope(event.currentTarget.value)}>{page.scopes.map(item=><option value={item.id}>{item.title}</option>)}</select></label></div>
@@ -225,7 +235,7 @@ function ContextComposition({page,scope,encoding,onScope,onFilter,onEstimate}:{p
       <div><small>Discovered tool definitions</small><strong>{c.discovered_tools}</strong></div>
       <div><small>Distinct MCP references in wrapper code</small><strong>{c.mcp_references}</strong></div>
     </div>
-    <p class="muted">Available local skills ({c.available_skills}) and configured MCP declarations ({c.configured_mcp}) reflect your local harness setup. Observed activations ({c.observed_skills} skills, {c.observed_mcp} MCP calls) count explicit executions in the selected session.</p>
+    <p class="muted">Agents use two-stage progressive disclosure for skills: all {c.discovered_skills || 'enabled'} catalog skill descriptors (names, triggers, and SKILL.md paths) are sent in the developer prompt so the model considers them on every turn, while full SKILL.md bodies ({c.observed_skills} activated in this scope) are read only when a prompt matches a skill trigger. Installed on disk: {c.available_skills} skills, {c.configured_mcp} MCP declarations.</p>
   </section>;
 }
 
@@ -269,7 +279,7 @@ function Timeline({ capture, nested = false, ancestry }: { capture: Capture; nes
           <option value="auto">Auto / known model</option><option value="o200k_base">o200k estimate</option><option value="cl100k_base">cl100k estimate</option>
         </select></label>
       </div>}
-      {mode==='events'&&<><StatRow stats={page.stats} availableSkills={page.capabilities.available_skills} filter={filter} onFilter={value=>void load(scope,value)}/>
+      {mode==='events'&&<><StatRow stats={page.stats} capabilities={page.capabilities} filter={filter} onFilter={value=>void load(scope,value)}/>
       <div class="toolbar"><label>Scope <select value={scope} onChange={event=>void load(event.currentTarget.value,filter)}>{page.scopes.map(item=><option value={item.id}>{item.title}</option>)}</select></label>
         {filter&&<button onClick={()=>void load(scope==='Current harness inventory'&&filter==='available_skills'?'all':scope,'')}>Clear {filter.startsWith('id:')?'related event':filter.replaceAll('_',' ')} ×</button>}
         <span class="muted">{page.cards.length} / {page.total} records</span>

@@ -247,6 +247,61 @@ pub fn current_baseline(
     })
 }
 
+fn attach_harness_inventory(
+    mut doc: Document,
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+) -> Document {
+    let mut baseline = if let Some(workspace) = workspace {
+        baseline::discover(workspace, None, doc.encoding.as_deref()).unwrap_or_default()
+    } else {
+        Evidence::default()
+    };
+    if let Some(home) = home {
+        let inventory = baseline::inventory(home, doc.encoding.as_deref());
+        let offset = baseline.items.len();
+        for (index, mut item) in inventory.items.into_iter().enumerate() {
+            if baseline.items.iter().any(|existing| {
+                existing.kind == item.kind
+                    && existing.source.path == item.source.path
+                    && existing.label == item.label
+            }) {
+                continue;
+            }
+            item.id = format!("inventory:{}", offset + index);
+            baseline.items.push(item);
+        }
+        baseline.diagnostics.extend(inventory.diagnostics);
+    }
+    if baseline.items.is_empty() {
+        return doc;
+    }
+    let mut startup = Vec::new();
+    let mut inventory_cards = Vec::new();
+    for (index, item) in baseline.items.iter().enumerate() {
+        let is_inventory = item.id.starts_with("inventory:");
+        let group = if is_inventory {
+            "Current harness inventory"
+        } else {
+            "Startup · current configuration"
+        };
+        let mut card = item_card(item, index, true, group.into());
+        if let Ok(Some(text)) = baseline::instruction_preview(item) {
+            card.preview = Some(excerpt(&text));
+        }
+        if is_inventory {
+            inventory_cards.push(card);
+        } else {
+            startup.push(card);
+        }
+    }
+    startup.extend(doc.cards);
+    startup.extend(inventory_cards);
+    doc.cards = startup;
+    doc.baseline = baseline;
+    doc
+}
+
 pub fn open(
     session: Session,
     workspace: Option<&Path>,
@@ -255,13 +310,34 @@ pub fn open(
 ) -> io::Result<Document> {
     catalog::regular_file(&session.path)?;
     match session.provider {
-        Provider::Copilot => return open_copilot(session, encoding),
-        Provider::CopilotCli => return harness::copilot_cli(session, encoding),
-        Provider::VscodeChat => return harness::vscode_chat(session, encoding),
-        Provider::ClaudeCode => return harness::claude(session, encoding),
-        Provider::GeminiCli => return harness::gemini(session, encoding),
+        Provider::Copilot => {
+            return open_copilot(session, encoding)
+                .map(|doc| attach_harness_inventory(doc, workspace, home));
+        }
+        Provider::CopilotCli => {
+            return harness::copilot_cli(session, encoding)
+                .map(|doc| attach_harness_inventory(doc, workspace, home));
+        }
+        Provider::VscodeChat => {
+            return harness::vscode_chat(session, encoding)
+                .map(|doc| attach_harness_inventory(doc, workspace, home));
+        }
+        Provider::ClaudeCode => {
+            return harness::claude(session, encoding)
+                .map(|doc| attach_harness_inventory(doc, workspace, home));
+        }
+        Provider::GeminiCli => {
+            return harness::gemini(session, encoding)
+                .map(|doc| attach_harness_inventory(doc, workspace, home));
+        }
         Provider::Codex => {}
-        _ => return Ok(harness::opaque(session, encoding)),
+        _ => {
+            return Ok(attach_harness_inventory(
+                harness::opaque(session, encoding),
+                workspace,
+                home,
+            ));
+        }
     }
     let observed = codex_session(&session.path)?;
     let mut diagnostics: Vec<_> = observed
@@ -467,6 +543,12 @@ pub fn open(
             if cards[index].kind == "tool_call" && cards[index].label == "exec" {
                 cards[index].label = "Code-mode exec wrapper".into();
                 cards[index].tool_references = codex_events::referenced_tools(&preview.text);
+                projector.observe_skill_reads(
+                    &preview.text,
+                    line,
+                    cards[index].timestamp.clone(),
+                    selected_encoding,
+                );
             }
             cards[index].measurement = preview.measurement;
             if cards[index].kind == "tool_result" {
@@ -552,6 +634,7 @@ pub fn open(
     }
     let startup_end = startup_count.min(cards.len());
     cards[startup_end..].sort_by_key(|card| card.source.line.unwrap_or_default());
+    cards.extend(projector.catalog_cards);
     cards.extend(inventory_cards);
     let resolved_encoding = selected_encoding.map(str::to_owned).or(encoding);
     Ok(Document {
@@ -583,11 +666,17 @@ fn stats(cards: &[&Card]) -> Stats {
     for card in cards {
         match card.kind.as_str() {
             "instruction" | "skill" => {
-                if identities.insert((
-                    card.kind.as_str(),
-                    card.source.path.as_str(),
-                    card.label.as_str(),
-                )) {
+                let path_key = card
+                    .reference
+                    .as_deref()
+                    .filter(|_| card.kind == "skill")
+                    .unwrap_or(card.source.path.as_str());
+                let label_key = if card.kind == "skill" {
+                    ""
+                } else {
+                    card.label.as_str()
+                };
+                if identities.insert((card.kind.as_str(), path_key, label_key)) {
                     let metric = if card.kind == "instruction" {
                         &mut result.instructions
                     } else {
@@ -715,6 +804,7 @@ impl Document {
                             card.kind == "skill"
                                 && matches!(card.state.as_str(), "available" | "configured")
                         }
+                        "discovered_skills" => card.kind == "skill" && card.state == "discovered",
                         "observed_skills" => {
                             card.kind == "skill"
                                 && matches!(card.state.as_str(), "observed" | "included")

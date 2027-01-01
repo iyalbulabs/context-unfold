@@ -47,6 +47,7 @@ pub struct TurnSummary {
 pub struct Capabilities {
     pub configured_instructions: usize,
     pub available_skills: usize,
+    pub discovered_skills: usize,
     pub observed_skills: usize,
     pub discovered_tools: usize,
     pub configured_mcp: usize,
@@ -207,7 +208,8 @@ pub fn capabilities(scoped: &[&Card], all_cards: &[Card]) -> Capabilities {
                 }
             }
             "skill" if matches!(card.state.as_str(), "available" | "configured") => {
-                if skill_ids.insert((&card.label, &card.scope)) {
+                let key = card.reference.as_deref().unwrap_or(&card.source.path);
+                if skill_ids.insert(key) {
                     result.available_skills += 1;
                 }
             }
@@ -222,12 +224,23 @@ pub fn capabilities(scoped: &[&Card], all_cards: &[Card]) -> Capabilities {
             _ => {}
         }
     }
+    let mut discovered_skill_ids = HashSet::new();
+    let mut observed_skill_ids = HashSet::new();
     let mut agent_ids = HashSet::new();
     let mut mcp_refs = HashSet::new();
     for card in scoped {
         match card.kind.as_str() {
+            "skill" if card.state == "discovered" => {
+                let key = card.reference.as_deref().unwrap_or(&card.label);
+                if discovered_skill_ids.insert(key) {
+                    result.discovered_skills += 1;
+                }
+            }
             "skill" if card.state == "observed" || card.state == "included" => {
-                result.observed_skills += 1
+                let key = card.reference.as_deref().unwrap_or(&card.label);
+                if observed_skill_ids.insert(key) {
+                    result.observed_skills += 1;
+                }
             }
             "tool_definition" if card.state == "discovered" => result.discovered_tools += 1,
             "command" => result.executed_commands += 1,
@@ -259,7 +272,10 @@ pub fn composition(cards: &[&Card]) -> Vec<Composition> {
         }
         let name = match card.kind.as_str() {
             "instruction" => "Instructions",
-            "skill" => "Skills",
+            "skill" if card.state == "discovered" => {
+                "Skill catalog descriptors (<skills_instructions>)"
+            }
+            "skill" => "Activated skills (SKILL.md read)",
             "user_prompt" => "User prompts",
             "message" | "assistant_message" | "assistant_answer" => "Conversation messages",
             "tool_call" => "Tool calls / arguments",

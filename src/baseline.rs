@@ -223,11 +223,24 @@ fn real_dir(path: &Path) -> bool {
 }
 
 fn skills(root: &Path, evidence: &mut Evidence, encoding: Option<&str>) {
-    if !real_dir(root) {
+    skills_bounded(root, root, 0, 5, evidence, encoding);
+}
+
+fn skills_bounded(
+    base_root: &Path,
+    current: &Path,
+    depth: usize,
+    max_depth: usize,
+    evidence: &mut Evidence,
+    encoding: Option<&str>,
+) {
+    if depth > max_depth || !real_dir(current) {
         return;
     }
-    let Ok(entries) = fs::read_dir(root) else {
-        report(evidence, root, "skill directory unavailable");
+    let Ok(entries) = fs::read_dir(current) else {
+        if depth == 0 {
+            report(evidence, current, "skill directory unavailable");
+        }
         return;
     };
     let mut paths: Vec<_> = entries
@@ -236,33 +249,40 @@ fn skills(root: &Path, evidence: &mut Evidence, encoding: Option<&str>) {
         .collect();
     paths.sort();
     for dir in paths {
-        if !real_dir(&dir) {
+        let name = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if name.starts_with('.') || !real_dir(&dir) {
             continue;
         }
         let path = dir.join("SKILL.md");
         if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
-            let name = dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let rel_label = dir
+                .strip_prefix(base_root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|rel| !rel.is_empty())
+                .unwrap_or_else(|| name.clone());
             let header = skill_header(&path).ok().flatten();
             // Only source frontmatter is measured; rendered prompt descriptors
             // and full skill content remain unavailable.
             configured_item(
                 evidence,
                 &path,
-                root,
-                name,
+                base_root,
+                rel_label,
                 Kind::Skill,
                 header.as_deref(),
                 encoding,
             );
         }
+        skills_bounded(base_root, &dir, depth + 1, max_depth, evidence, encoding);
     }
 }
 
-fn skill_header(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn skill_header(path: &Path) -> io::Result<Option<String>> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Ok(None);
     }
@@ -510,6 +530,24 @@ pub fn inventory(home: &Path, encoding: Option<&str>) -> Evidence {
         let root = user_home.join(".agents");
         if real_dir(&root) {
             skills(&root.join("skills"), &mut evidence, selected);
+        }
+        let claude_root = user_home.join(".claude");
+        if real_dir(&claude_root) {
+            skills(&claude_root.join("skills"), &mut evidence, selected);
+            let claude_marketplaces = claude_root.join("plugins/marketplaces");
+            if real_dir(&claude_root.join("plugins")) && real_dir(&claude_marketplaces) {
+                if let Ok(entries) = fs::read_dir(&claude_marketplaces) {
+                    let mut dirs: Vec<_> = entries
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|p| real_dir(p))
+                        .collect();
+                    dirs.sort();
+                    for market in dirs {
+                        skills(&market.join("skills"), &mut evidence, selected);
+                    }
+                }
+            }
         }
     }
     skills(&home.join("skills"), &mut evidence, selected);

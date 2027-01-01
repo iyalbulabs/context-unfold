@@ -73,13 +73,24 @@ struct AgentActivity {
     model: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct DeveloperPayload {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    role: Option<String>,
+    #[serde(default)]
+    content: Vec<VisiblePart>,
+}
+
 pub struct Projector {
     path: String,
     current_group: String,
     turn_indexes: HashMap<usize, usize>,
     current_turn: Option<usize>,
     pub completed_messages: HashSet<(String, String, String)>,
+    pub catalog_cards: Vec<Card>,
     pub extra: Vec<Card>,
+    catalog_skills: Vec<(String, String)>,
     seen: HashSet<String>,
     budget: usize,
 }
@@ -97,7 +108,9 @@ impl Projector {
             turn_indexes,
             current_turn: None,
             completed_messages: HashSet::new(),
+            catalog_cards: Vec::new(),
             extra: Vec::new(),
+            catalog_skills: Vec::new(),
             seen: HashSet::new(),
             budget: 4 * 1024 * 1024,
         }
@@ -127,6 +140,180 @@ impl Projector {
             card.detail = Some(visible);
         }
     }
+    fn observe_developer_catalogs(
+        &mut self,
+        payload: &RawValue,
+        line: usize,
+        timestamp: Option<String>,
+        encoding: Option<&str>,
+    ) {
+        let Ok(dev) = serde_json::from_str::<DeveloperPayload>(payload.get()) else {
+            return;
+        };
+        if dev.kind.as_deref() != Some("message") || dev.role.as_deref() != Some("developer") {
+            return;
+        }
+        for part in dev.content {
+            let Some(text) = part.text.as_deref() else {
+                continue;
+            };
+            if let Some(block) = between(text, "<skills_instructions>", "</skills_instructions>") {
+                let mut roots = HashMap::<String, String>::new();
+                for entry in block.lines() {
+                    let trimmed = entry.trim();
+                    if let Some(rest) = trimmed.strip_prefix("- `") {
+                        if let Some((key, value)) = rest.split_once("` = `") {
+                            if let Some(root) = value.strip_suffix('`') {
+                                roots.insert(key.to_owned(), root.to_owned());
+                            }
+                        }
+                    }
+                }
+                for (idx, entry) in block.lines().enumerate() {
+                    let trimmed = entry.trim();
+                    let Some(rest) = trimmed.strip_prefix("- ") else {
+                        continue;
+                    };
+                    let Some((left, file_part)) = rest.rsplit_once("(file:") else {
+                        continue;
+                    };
+                    let Some(raw_path) = file_part.trim().strip_suffix(')') else {
+                        continue;
+                    };
+                    let raw_path = raw_path.trim();
+                    if !raw_path.ends_with("SKILL.md") {
+                        continue;
+                    }
+                    let name = left
+                        .split(": ")
+                        .next()
+                        .unwrap_or(left)
+                        .trim()
+                        .trim_end_matches(':')
+                        .trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let resolved = if let Some((alias, suffix)) = raw_path.split_once('/') {
+                        if let Some(root) = roots.get(alias) {
+                            format!("{root}/{suffix}")
+                        } else {
+                            raw_path.to_owned()
+                        }
+                    } else {
+                        raw_path.to_owned()
+                    };
+                    if !self.seen.insert(format!("catalog_skill:{name}:{resolved}")) {
+                        continue;
+                    }
+                    let scope = Path::new(&resolved)
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| self.path.clone());
+                    let mut card = empty_card(
+                        format!("event:{line}:skill:{idx}"),
+                        "skill",
+                        name.to_owned(),
+                        Source {
+                            path: self.path.clone(),
+                            line: Some(line),
+                        },
+                        "Session startup · skill & tool catalog".into(),
+                    );
+                    card.state = "discovered".into();
+                    card.scope = scope;
+                    card.reference = Some(resolved.clone());
+                    card.timestamp = timestamp.clone();
+                    if let Ok(Some(header)) = baseline::skill_header(Path::new(&resolved)) {
+                        let (safe, redacted) = baseline::redact(&header);
+                        card.preview = Some(excerpt(&safe));
+                        if !redacted {
+                            card.measurement = Some(measure_text(&header, encoding));
+                        }
+                        if safe.len() <= self.budget {
+                            self.budget -= safe.len();
+                            card.detail = Some(safe);
+                        }
+                    } else {
+                        card.preview =
+                            Some(format!("Skill descriptor in session catalog · {resolved}"));
+                    }
+                    self.catalog_skills.push((name.to_owned(), resolved));
+                    self.catalog_cards.push(card);
+                }
+            }
+            if let Some(block) = between(text, "<tools>", "</tools>") {
+                for (idx, entry) in block.lines().enumerate() {
+                    let trimmed = entry.trim();
+                    let Some(rest) = trimmed.strip_prefix("- ") else {
+                        continue;
+                    };
+                    let name = rest.split(':').next().unwrap_or(rest).trim();
+                    if name.is_empty()
+                        || name.chars().any(char::is_whitespace)
+                        || !self.seen.insert(format!("catalog_tool:{name}"))
+                    {
+                        continue;
+                    }
+                    let mut card = empty_card(
+                        format!("event:{line}:deftool:{idx}"),
+                        "tool_definition",
+                        name.to_owned(),
+                        Source {
+                            path: self.path.clone(),
+                            line: Some(line),
+                        },
+                        "Session startup · skill & tool catalog".into(),
+                    );
+                    card.state = "discovered".into();
+                    card.timestamp = timestamp.clone();
+                    card.reference =
+                        Some("Deferred tool namespace in session <tools> catalog".into());
+                    self.catalog_cards.push(card);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn observe_skill_reads(
+        &mut self,
+        command_text: &str,
+        line: usize,
+        time: Option<String>,
+        encoding: Option<&str>,
+    ) {
+        if !command_text.contains("SKILL.md") {
+            return;
+        }
+        let matches: Vec<_> = self
+            .catalog_skills
+            .iter()
+            .filter(|(_, path)| command_text.contains(path.as_str()))
+            .cloned()
+            .collect();
+        for (idx, (name, resolved)) in matches.into_iter().enumerate() {
+            if !self
+                .seen
+                .insert(format!("skill_read:{}:{resolved}", self.current_group))
+            {
+                continue;
+            }
+            let mut card = self.card(line, "skill", name, time.clone());
+            card.id = format!("event:{line}:skill_read:{idx}");
+            card.state = "observed".into();
+            card.reference = Some(resolved.clone());
+            if let Ok(Some(header)) = baseline::skill_header(Path::new(&resolved)) {
+                let (safe, redacted) = baseline::redact(&header);
+                card.preview = Some(excerpt(&safe));
+                if !redacted {
+                    card.measurement = Some(measure_text(&header, encoding));
+                }
+            }
+            self.extra.push(card);
+        }
+    }
+
     pub fn observe(
         &mut self,
         bytes: &[u8],
@@ -137,6 +324,12 @@ impl Projector {
         let Ok(record) = serde_json::from_slice::<Envelope>(bytes) else {
             return;
         };
+        if record.kind == "response_item" {
+            if let Some(payload) = record.payload.as_deref() {
+                self.observe_developer_catalogs(payload, line, record.timestamp, encoding);
+            }
+            return;
+        }
         if record.kind != "event_msg" {
             return;
         }
@@ -302,9 +495,12 @@ impl Projector {
                 }
                 if let Some(raw) = command.command {
                     if let Ok(text) = serde_json::from_str::<String>(raw.get()) {
+                        self.observe_skill_reads(&text, line, card.timestamp.clone(), encoding);
                         self.text(&mut card, &text, encoding);
                     } else if let Ok(parts) = serde_json::from_str::<Vec<String>>(raw.get()) {
-                        self.text(&mut card, &parts.join(" "), encoding);
+                        let joined = parts.join(" ");
+                        self.observe_skill_reads(&joined, line, card.timestamp.clone(), encoding);
+                        self.text(&mut card, &joined, encoding);
                     }
                 }
                 self.extra.push(card);
@@ -377,6 +573,12 @@ impl Projector {
             _ => {} // provider reasoning and hidden records excluded
         }
     }
+}
+
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let end = text[start..].find(close)? + start;
+    Some(&text[start..end])
 }
 
 /// A lexical reference in the exec wrapper is not proof of invocation.

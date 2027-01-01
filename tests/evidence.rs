@@ -545,3 +545,72 @@ fn copilot_cli_groups_user_prompt_with_multi_step_assistant_turns() {
     assert_eq!(page.turn_summaries[0].spend.requests, 2);
     assert_eq!(page.turn_summaries[0].spend.input, Some(2200));
 }
+
+#[test]
+fn developer_skills_catalog_and_nested_global_skills_are_discovered_and_reads_observed() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let global_skills = dir.path().join(".agents/skills");
+    fs::create_dir_all(global_skills.join("caveman")).unwrap();
+    fs::write(
+        global_skills.join("caveman/SKILL.md"),
+        "---\nname: caveman\ndescription: brief\n---\nSECRET-SKILL-BODY",
+    )
+    .unwrap();
+    fs::create_dir_all(global_skills.join("foundry/finetuning")).unwrap();
+    fs::write(
+        global_skills.join("foundry/finetuning/SKILL.md"),
+        "---\nname: finetuning\ndescription: tune\n---\nBODY",
+    )
+    .unwrap();
+    let caveman_path = global_skills
+        .join("caveman/SKILL.md")
+        .to_string_lossy()
+        .into_owned();
+    let root_str = global_skills.to_string_lossy().into_owned();
+    let path = dir.path().join("session.jsonl");
+    let dev_text = format!(
+        "PRIVATE-SYSTEM-PROSE\n<skills_instructions>\n### Skill roots\n- `r0` = `{root_str}`\n### Available skills\n- caveman: (file: r0/caveman/SKILL.md)\n- finetuning: (file: r0/foundry/finetuning/SKILL.md)\n</skills_instructions>\n<tools>\nDeferred tool namespaces:\n- mcp__codex_apps__notion:PRIVATE-TOOL-DESC\n</tools>"
+    );
+    let record = serde_json::json!({
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": dev_text}]
+        }
+    });
+    let cmd_record = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "item": {
+                "type": "CommandExecution",
+                "id": "cmd-skill",
+                "command": format!("cat {caveman_path}"),
+                "exit_code": 0
+            }
+        }
+    });
+    fs::write(
+        &path,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"s1\",\"thread_source\":\"user\"}}}}\n{record}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t1\"}}}}\n{cmd_record}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\"}}}}\n"
+        ),
+    )
+    .unwrap();
+    let session = session_metadata(&path, Provider::Codex, true).unwrap();
+    let doc = inspector::open(session, None, None, Some("o200k_base".into())).unwrap();
+    let page = doc.page(None, "all", "", 0);
+    assert_eq!(page.stats.skills.count, 2);
+    assert_eq!(page.capabilities.discovered_skills, 2);
+    assert_eq!(page.capabilities.observed_skills, 1);
+    assert_eq!(page.capabilities.discovered_tools, 1);
+    let serialized = serde_json::to_string(&page).unwrap();
+    assert!(!serialized.contains("PRIVATE-SYSTEM-PROSE"));
+    assert!(!serialized.contains("PRIVATE-TOOL-DESC"));
+    assert!(!serialized.contains("SECRET-SKILL-BODY"));
+}
