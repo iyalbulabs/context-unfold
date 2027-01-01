@@ -1,0 +1,5 @@
+{"kind":0,"v":{"version":3,"creationDate":1798761600000,"sessionId":"chat-test","requests":[]}}
+{"kind":2,"k":["requests"],"v":[{"requestId":"request-1","timestamp":1798761600100,"modelId":"copilot/gpt-5","message":{"text":"hello world"},"response":[]}]}
+{"kind":1,"k":["customTitle"],"v":"Synthetic saved chat"}
+{"kind":2,"k":["requests",0,"response"],"v":[{"kind":"thinking","value":"SYNTHETIC-HIDDEN-REASONING"},{"kind":"toolInvocationSerialized","toolId":"read_file","toolCallId":"tool-1","isComplete":true},{"value":"hello world"}]}
+{"kind":1,"k":["requests",0,"completionTokens"],"v":12}

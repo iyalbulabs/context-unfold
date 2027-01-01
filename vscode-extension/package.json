@@ -2,7 +2,7 @@
   "name": "context-unfold",
   "displayName": "Context Unfold",
   "description": "Inspect agent context, step by step, inside VS Code.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "iyalbulabs",
   "license": "MIT",
   "repository": {
@@ -64,7 +64,7 @@
       },
       {
         "command": "contextUnfold.addRoot",
-        "title": "Context Unfold: Approve Session Directory",
+        "title": "Context Unfold: Add Session Directory",
         "icon": "$(folder-opened)"
       },
       {
@@ -77,7 +77,7 @@
       },
       {
         "command": "contextUnfold.clear",
-        "title": "Context Unfold: Clear Approved Sources"
+        "title": "Context Unfold: Clear Additional Sources"
       },
       {
         "command": "contextUnfold.baseline",
@@ -121,6 +121,12 @@
             "o200k_base"
           ],
           "description": "Offline text tokenizer. Auto uses a known model mapping."
+        },
+        "contextUnfold.autoDiscover": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Automatically discover metadata from known local agent session stores across all workspaces."
         }
       }
     }

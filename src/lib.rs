@@ -28,6 +28,7 @@ pub enum Kind {
     ToolResult,
     Message,
     Compaction,
+    Configuration,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -183,6 +184,37 @@ struct RecordPayload {
     cwd: Option<String>,
     model: Option<String>,
     info: Option<UsageInfo>,
+    response_id: Option<String>,
+    usage: Option<ReportedUsage>,
+    turn_id: Option<String>,
+    tools: Option<Vec<ToolDescriptor>>,
+}
+
+#[derive(Deserialize)]
+struct ToolDescriptor {
+    name: Option<String>,
+    #[serde(default)]
+    tools: Vec<ToolDescriptor>,
+}
+
+fn tool_names(tools: Vec<ToolDescriptor>, prefix: &str, names: &mut Vec<String>) {
+    for tool in tools {
+        let name = tool.name.unwrap_or_default();
+        let qualified = if prefix.is_empty() {
+            name.clone()
+        } else if name.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        if tool.tools.is_empty() {
+            if !qualified.is_empty() {
+                names.push(qualified);
+            }
+        } else {
+            tool_names(tool.tools, &qualified, names);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -206,6 +238,9 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
     let mut current_turn = None;
     let mut model = None;
     let mut last_total = None;
+    let mut response_usage = std::collections::HashSet::new();
+    let mut explicit_turns = HashMap::<String, usize>::new();
+    let mut response_observations = Vec::new();
     let mut line = 0;
     loop {
         let mut bytes = Vec::new();
@@ -246,6 +281,13 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
             (Some("event_msg"), Some("task_started" | "turn_started")) => {
                 model = None;
                 current_turn = Some(evidence.turns.len());
+                if let Some(turn_id) = record
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.turn_id.as_ref())
+                {
+                    explicit_turns.insert(turn_id.clone(), evidence.turns.len());
+                }
                 evidence.turns.push(Turn {
                     id: format!("turn:{line}"),
                     source: source(path, Some(line)),
@@ -292,6 +334,62 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                     });
                 }
             }
+            (Some("response_item"), Some("additional_tools")) => {
+                let mut names = Vec::new();
+                if let Some(tools) = record.payload.and_then(|payload| payload.tools) {
+                    tool_names(tools, "", &mut names);
+                }
+                for (index, label) in names.into_iter().enumerate() {
+                    let id = format!("item:{line}:tool:{index}");
+                    if let Some(turn) = current_turn {
+                        evidence.turns[turn].item_ids.push(id.clone());
+                    }
+                    evidence.items.push(Item {
+                        id,
+                        label,
+                        kind: Kind::ToolDefinition,
+                        state: State::Discovered,
+                        source: source(path, Some(line)),
+                        scope: path.to_string_lossy().into_owned(),
+                        timestamp: record.timestamp.clone(),
+                        content_hash: None,
+                        measurement: None,
+                        model: model.clone(),
+                        record_hash: None,
+                    });
+                }
+            }
+            (
+                Some("response_item"),
+                Some("configuration_update" | "agent_message" | "compaction"),
+            )
+            | (Some("event_msg"), Some("thread_settings_applied")) => {
+                let (kind, label) = match payload_type {
+                    Some("agent_message") => (Kind::Message, "Inter-agent message"),
+                    Some("compaction") => (Kind::Compaction, "Context compaction"),
+                    Some("thread_settings_applied") => {
+                        (Kind::Configuration, "Thread settings applied")
+                    }
+                    _ => (Kind::Configuration, "Configuration update"),
+                };
+                let id = format!("item:{line}");
+                if let Some(turn) = current_turn {
+                    evidence.turns[turn].item_ids.push(id.clone());
+                }
+                evidence.items.push(Item {
+                    id,
+                    label: label.into(),
+                    kind,
+                    state: State::ObservedAction,
+                    source: source(path, Some(line)),
+                    scope: path.to_string_lossy().into_owned(),
+                    timestamp: record.timestamp,
+                    content_hash: None,
+                    measurement: None,
+                    model: model.clone(),
+                    record_hash: None,
+                });
+            }
             (Some("turn_context"), _) => {
                 model = record
                     .payload
@@ -300,6 +398,39 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                 if model.is_some() {
                     evidence.model = model.clone();
                 }
+            }
+            (Some("token_usage_record"), _) => {
+                let Some(payload) = record.payload else {
+                    continue;
+                };
+                let (Some(response_id), Some(usage)) = (payload.response_id, payload.usage) else {
+                    continue;
+                };
+                if !response_usage.insert(response_id.clone()) {
+                    continue;
+                }
+                let id = format!("usage:response:{response_id}");
+                let turn = payload
+                    .turn_id
+                    .as_ref()
+                    .and_then(|turn| explicit_turns.get(turn))
+                    .copied()
+                    .or(current_turn);
+                if let Some(turn) = turn {
+                    evidence.turns[turn].usage_ids.push(id.clone());
+                }
+                response_observations.push(UsageObservation {
+                    id,
+                    source: source(path, Some(line)),
+                    timestamp: record.timestamp,
+                    model: payload.model.or(model.clone()),
+                    input_tokens: usage.input_tokens,
+                    cached_input_tokens: usage
+                        .cached_input_tokens
+                        .filter(|cached| *cached <= usage.input_tokens),
+                    output_tokens: usage.output_tokens,
+                    coverage: "response",
+                });
             }
             (Some("event_msg"), Some("token_count")) => {
                 if let Some(info) = record.payload.and_then(|payload| payload.info) {
@@ -416,6 +547,28 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                 message: "unsupported record type",
             }),
         }
+    }
+    if !response_observations.is_empty() {
+        let canonical_ids: std::collections::HashSet<_> = response_observations
+            .iter()
+            .map(|usage| usage.id.clone())
+            .collect();
+        let mut removed = std::collections::HashSet::new();
+        for turn in &mut evidence.turns {
+            if turn.usage_ids.iter().any(|id| canonical_ids.contains(id)) {
+                turn.usage_ids.retain(|id| {
+                    if canonical_ids.contains(id) {
+                        true
+                    } else {
+                        removed.insert(id.clone());
+                        false
+                    }
+                });
+            }
+        }
+        evidence.usage.retain(|usage| !removed.contains(&usage.id));
+        evidence.usage.extend(response_observations);
+        evidence.usage.sort_by_key(|usage| usage.source.line);
     }
     Ok(evidence)
 }

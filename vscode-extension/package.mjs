@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const stage = join(root, 'target', 'vscode-package-v3');
+const stage = join(root, 'target', 'vscode-package-v4');
 const platform = { linux: 'linux', darwin: 'darwin', win32: 'win32' }[process.platform];
 const architecture = { x64: 'x64', arm64: 'arm64' }[process.arch];
 if (!platform || !architecture) throw new Error('Unsupported local extension target.');
@@ -25,7 +25,7 @@ for (const name of ['demo-session.jsonl', 'demo-child.jsonl', 'copilot-otlp.json
 }
 await copyFile(join(root, 'target', 'release', executable), join(stage, 'bin', executable));
 if (process.platform !== 'win32') await chmod(join(stage, 'bin', executable), 0o755);
-const output = join(root, 'target', 'context-unfold-' + target + '-v0.3.vsix');
+const output = join(root, 'target', 'context-unfold-' + target + '-v0.4.vsix');
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const result = spawnSync(npm, ['exec', '--yes', '--package=@vscode/vsce@4.1.1', '--',
     'vsce', 'package', '--target', target, '--no-dependencies', '--out', output], { cwd: stage, stdio: 'inherit' });

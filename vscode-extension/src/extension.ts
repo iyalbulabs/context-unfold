@@ -4,57 +4,77 @@ import * as fs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { WorkerClient } from './worker';
 
-type Provider = 'codex' | 'copilot';
-interface ApprovedSource { provider: Provider; path: string; directory: boolean }
-interface Session { provider: Provider; id: string; title: string; path: string; workspace: string | null; modified_ms: number | null; coverage: string; parent_id: string | null }
+import { discoverHarnesses, labels, type Provider, type ApprovedSource, type Harness } from './discovery';
+
+interface Session { provider: Provider; id: string; title: string; path: string; workspace: string | null; modified_ms: number | null; created_ms: number | null; created_source: string; coverage: string; parent_id: string | null }
 interface Catalog { sessions: Session[]; issues: string[] }
-type Node = { type: 'provider'; provider: Provider } | { type: 'workspace'; provider: Provider; workspace: string } | { type: 'session'; session: Session } | { type: 'notice'; label: string };
-const labels: Record<Provider, string> = { codex: 'Codex', copilot: 'Copilot' };
+type Node = { type: 'all' } | { type: 'harnesses' } | { type: 'provider'; provider: Provider } | { type: 'session'; session: Session } | { type: 'notice'; label: string };
 
 class SessionTree implements vscode.TreeDataProvider<Node> {
   private changes = new vscode.EventEmitter<Node | undefined>();
   readonly onDidChangeTreeData = this.changes.event;
   catalog: Catalog = { sessions: [], issues: [] };
+  harnesses: Harness[] = [];
+  loading = true;
 
-  update(catalog: Catalog) { this.catalog = catalog; this.changes.fire(undefined); }
+  update(catalog: Catalog, harnesses: Harness[] = this.harnesses) {
+    this.catalog = catalog; this.harnesses = harnesses; this.loading = false;
+    this.changes.fire(undefined);
+  }
 
   getChildren(node?: Node): Node[] {
     if (!node) return [
-      { type: 'provider', provider: 'codex' },
-      { type: 'provider', provider: 'copilot' },
+      { type: 'all' }, { type: 'harnesses' },
       ...this.catalog.issues.map(label => ({ type: 'notice' as const, label })),
     ];
+    if (node.type === 'all') return this.catalog.sessions.length
+      ? this.catalog.sessions.map(session => ({ type: 'session', session }))
+      : [{ type: 'notice', label: this.loading ? 'Discovering local sessions…' : 'No local session records found' }];
+    if (node.type === 'harnesses') {
+      const providers = new Set([...this.harnesses.map(harness => harness.provider), ...this.catalog.sessions.map(session => session.provider)]);
+      return providers.size ? [...providers].sort((a,b)=>labels[a].localeCompare(labels[b])).map(provider => ({type:'provider',provider}))
+        : [{ type: 'notice', label: 'No known local harness stores found' }];
+    }
     if (node.type === 'provider') {
       const matches = this.catalog.sessions.filter(session => session.provider === node.provider);
-      const groups = [...new Set(matches.map(session => session.workspace || 'Workspace unavailable'))];
-      return groups.length ? groups.map(workspace => ({ type: 'workspace', provider: node.provider, workspace }))
-        : [{ type: 'notice', label: 'No approved session records' }];
+      if (matches.length) return matches.map(session => ({ type: 'session', session }));
+      return [{ type: 'notice', label: this.harnesses.find(harness => harness.provider === node.provider)?.detail || 'No records found' }];
     }
-    if (node.type === 'workspace') return this.catalog.sessions
-      .filter(session => session.provider === node.provider && (session.workspace || 'Workspace unavailable') === node.workspace)
-      .map(session => ({ type: 'session', session }));
     return [];
   }
 
   getTreeItem(node: Node): vscode.TreeItem {
-    if (node.type === 'provider') return new vscode.TreeItem(labels[node.provider], vscode.TreeItemCollapsibleState.Expanded);
-    if (node.type === 'workspace') {
-      const item = new vscode.TreeItem(path.basename(node.workspace) || node.workspace, vscode.TreeItemCollapsibleState.Expanded);
-      item.tooltip = node.workspace;
-      item.iconPath = new vscode.ThemeIcon('folder');
+    if (node.type === 'all') {
+      const item = new vscode.TreeItem('All sessions', vscode.TreeItemCollapsibleState.Expanded);
+      item.description = this.loading ? 'Scanning…' : String(this.catalog.sessions.length);
+      item.iconPath = new vscode.ThemeIcon('history');
+      return item;
+    }
+    if (node.type === 'harnesses') {
+      const item = new vscode.TreeItem('Agent harnesses', vscode.TreeItemCollapsibleState.Collapsed);
+      item.description = String(this.harnesses.length) + ' detected';
+      item.iconPath = new vscode.ThemeIcon('extensions');
+      return item;
+    }
+    if (node.type === 'provider') {
+      const harness = this.harnesses.find(item => item.provider === node.provider);
+      const item = new vscode.TreeItem(labels[node.provider], vscode.TreeItemCollapsibleState.Collapsed);
+      item.description = String(this.catalog.sessions.filter(session => session.provider === node.provider).length) + ' sessions';
+      item.tooltip = (harness?.detail || 'Imported evidence') + (harness?.roots.length ? '\n' + harness.roots.join('\n') : '');
+      item.iconPath = new vscode.ThemeIcon('terminal');
       return item;
     }
     if (node.type === 'notice') {
       const item = new vscode.TreeItem(node.label);
-      item.tooltip = node.label;
-      item.iconPath = new vscode.ThemeIcon('info');
-      return item;
+      item.tooltip = node.label; item.iconPath = new vscode.ThemeIcon('info'); return item;
     }
     const session = node.session;
     const item = new vscode.TreeItem(session.title);
-    item.id = session.path;
-    item.description = session.coverage + (session.modified_ms ? ' · ' + new Date(session.modified_ms).toLocaleString() : '');
-    item.tooltip = session.path;
+    // The same session may appear in All sessions and a harness group. VS Code
+    // requires unique tree identities across appearances, so let it assign IDs.
+    const created = session.created_ms != null ? new Date(session.created_ms).toLocaleString() : 'Creation unknown';
+    item.description = labels[session.provider] + ' · ' + created + (session.workspace ? ' · ' + path.basename(session.workspace) : '');
+    item.tooltip = [session.path, 'Created: ' + created + ' (' + session.created_source + ')', session.coverage, session.workspace || 'Workspace unavailable'].join('\n');
     item.iconPath = new vscode.ThemeIcon(session.parent_id ? 'git-branch' : 'comment-discussion');
     item.command = { command: 'contextUnfold.open', title: 'Open Session', arguments: [session] };
     return item;
@@ -69,7 +89,7 @@ export function activate(context: vscode.ExtensionContext) {
   const tree = new SessionTree();
   const view = vscode.window.createTreeView('contextUnfold.sessions', { treeDataProvider: tree, showCollapseAll: true });
   context.subscriptions.push(worker, tree, view);
-  let sources = context.workspaceState.get<ApprovedSource[]>('approvedSources.v3', []);
+  let sources = [...context.globalState.get<ApprovedSource[]>('additionalSources.v4', []), ...context.workspaceState.get<ApprovedSource[]>('approvedSources.v3', [])];
   let demoSources: ApprovedSource[] = [];
   let panel: vscode.WebviewPanel | undefined;
   let selected: Session | undefined;
@@ -84,8 +104,11 @@ export function activate(context: vscode.ExtensionContext) {
   };
 
   async function refresh() {
-    const catalog = await worker.request({ operation: 'discover', sources: [...sources, ...demoSources], workspaces: [...workspacePaths(), ...(demoSources.length ? [vscode.Uri.joinPath(context.extensionUri, "demo", "workspace").fsPath] : [])] }) as Catalog;
-    tree.update(catalog);
+    const automatic = vscode.workspace.getConfiguration('contextUnfold').get<boolean>('autoDiscover', true)
+      ? await discoverHarnesses(path.dirname(path.dirname(context.globalStorageUri.fsPath)))
+      : { sources: [], harnesses: [] };
+    const catalog = await worker.request({ operation: 'discover', sources: [...automatic.sources, ...sources, ...demoSources], workspaces: [...workspacePaths(), ...(demoSources.length ? [vscode.Uri.joinPath(context.extensionUri, "demo", "workspace").fsPath] : [])] }) as Catalog;
+    tree.update(catalog, automatic.harnesses);
     if (selected) {
       const replacement = catalog.sessions.find(session => session.path === selected?.path);
       if (replacement) await open(replacement);
@@ -133,7 +156,7 @@ export function activate(context: vscode.ExtensionContext) {
   }
 
   async function open(session: Session) {
-    if (!tree.catalog.sessions.some(item => item.path === session.path)) throw new Error('Session is not approved');
+    if (!tree.catalog.sessions.some(item => item.path === session.path)) throw new Error('Session was not discovered');
     const current = ++generation;
     selected = session;
     selectedPayload = undefined;
@@ -142,7 +165,7 @@ export function activate(context: vscode.ExtensionContext) {
     editor.title = 'Context Unfold: ' + session.title;
     editor.webview.postMessage({ type: 'loading' });
     const folders = workspacePaths();
-    const workspace = session.id === "synthetic-demo" ? vscode.Uri.joinPath(context.extensionUri, "demo", "workspace").fsPath : folders.find(folder => session.workspace && (session.workspace === folder || session.workspace.startsWith(folder + path.sep))) || (folders.length === 1 ? folders[0] : null);
+    const workspace = session.id === "synthetic-demo" ? vscode.Uri.joinPath(context.extensionUri, "demo", "workspace").fsPath : folders.find(folder => session.workspace && (session.workspace === folder || session.workspace.startsWith(folder + path.sep))) || null;
     try {
       const data = await worker.request({ operation: 'open', path: session.path, workspace,
         codex_home: session.id === "synthetic-demo" ? null : vscode.workspace.getConfiguration('contextUnfold').get<string>('codexHome', '') || null, encoding: encoding() });
@@ -181,26 +204,26 @@ export function activate(context: vscode.ExtensionContext) {
   register('contextUnfold.refresh', refresh);
   register('contextUnfold.open', async (session?: Session) => {
     if (session) return open(session);
-    const picked = await vscode.window.showQuickPick(tree.catalog.sessions.map(item => ({ label: item.title, description: labels[item.provider], detail: item.path, item })));
+    const picked = await vscode.window.showQuickPick(tree.catalog.sessions.map(item => ({ label: item.title, description: labels[item.provider] + ' · ' + (item.created_ms != null ? new Date(item.created_ms).toLocaleString() : 'Creation unknown'), detail: item.path, item })));
     if (picked) await open(picked.item);
   });
   async function approve(directory: boolean) {
-    const provider = await vscode.window.showQuickPick([{ label: 'Codex', provider: 'codex' as const }, { label: 'Copilot OTLP export', provider: 'copilot' as const }], { placeHolder: 'Choose evidence provider' });
+    const provider = await vscode.window.showQuickPick((['codex','copilot','copilot_cli','vscode_chat','claude_code','gemini_cli','antigravity'] as Provider[]).map(provider => ({label: labels[provider], provider})), { placeHolder: 'Choose evidence provider' });
     if (!provider) return;
     const files = await vscode.window.showOpenDialog({ canSelectFiles: !directory, canSelectFolders: directory, canSelectMany: true,
-      filters: directory ? undefined : { Records: [provider.provider === 'codex' ? 'jsonl' : 'json'] }, openLabel: 'Approve local evidence' });
+      filters: directory ? undefined : { Records: provider.provider === 'antigravity' ? ['pb'] : ['jsonl','json'] }, openLabel: 'Add local evidence' });
     if (!files?.length) return;
     for (const file of files) {
       if (!sources.some(source => source.path === file.fsPath && source.provider === provider.provider)) sources.push({ provider: provider.provider, path: file.fsPath, directory });
     }
-    await context.workspaceState.update('approvedSources.v3', sources);
+    await context.globalState.update('additionalSources.v4', sources); await context.workspaceState.update('approvedSources.v3', []);
     await refresh();
   }
   register('contextUnfold.addFile', () => approve(false));
   register('contextUnfold.addRoot', () => approve(true));
   register('contextUnfold.clear', async () => {
     sources = []; demoSources = []; selected = undefined; panel?.dispose();
-    await context.workspaceState.update('approvedSources.v3', sources); await refresh();
+    await context.globalState.update('additionalSources.v4', sources); await context.workspaceState.update('approvedSources.v3', []); await refresh();
   });
   register('contextUnfold.demo', async () => {
     const root = vscode.Uri.joinPath(context.extensionUri, 'demo').fsPath;
@@ -214,5 +237,6 @@ export function activate(context: vscode.ExtensionContext) {
     const demo = tree.catalog.sessions.find(session => session.id === 'synthetic-demo');
     if (demo) await open(demo);
   });
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => { if (event.affectsConfiguration('contextUnfold.autoDiscover')) void refresh().catch(error => tree.update({sessions:[],issues:[String(error)]})); }));
   void refresh().catch(error => tree.update({ sessions: [], issues: [String(error)] }));
 }

@@ -249,3 +249,95 @@ fn visible_messages_are_observed_and_provider_or_reasoning_content_is_ignored() 
     assert!(!serialized.contains("private-provider-instruction"));
     assert!(!serialized.contains("hidden"));
 }
+
+#[test]
+fn catalog_sorts_by_created_record_time_across_workspaces() {
+    use context_unfold::catalog::{ApprovedSource, Provider, discover};
+    let dir = tempfile::tempdir().unwrap();
+    let older = dir.path().join("rollout-older.jsonl");
+    let newer = dir.path().join("rollout-newer.jsonl");
+    fs::write(&newer, r#"{"type":"session_meta","timestamp":"2027-01-01T00:00:00Z","payload":{"id":"new","cwd":"/other"}}"#).unwrap();
+    fs::write(&older, r#"{"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":"old","cwd":"/different"}}"#).unwrap();
+    let source = ApprovedSource {
+        provider: Provider::Codex,
+        path: dir.path().to_owned(),
+        directory: true,
+        workspace_hint: None,
+        title_index: None,
+    };
+    let catalog = discover(&[source], &[dir.path().to_owned()]);
+    assert_eq!(catalog.sessions.len(), 2);
+    assert_eq!(catalog.sessions[0].id, "new");
+    assert_eq!(catalog.sessions[0].created_source, "session record");
+    assert!(catalog.sessions[0].created_ms > catalog.sessions[1].created_ms);
+}
+
+#[test]
+fn canonical_codex_usage_replaces_legacy_snapshot_in_same_turn() {
+    let records = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100}}}}
+{"type":"token_usage_record","payload":{"response_id":"a","turn_id":"turn","model":"gpt-5","usage":{"input_tokens":100,"cached_input_tokens":10,"output_tokens":5}}}
+{"type":"token_usage_record","payload":{"response_id":"a","turn_id":"turn","model":"gpt-5","usage":{"input_tokens":100,"cached_input_tokens":10,"output_tokens":5}}}
+"#;
+    let evidence = parse_codex(Cursor::new(records), Path::new("synthetic.jsonl")).unwrap();
+    assert_eq!(evidence.usage.len(), 1);
+    assert_eq!(evidence.usage[0].coverage, "response");
+    assert_eq!(evidence.usage[0].input_tokens, 100);
+    assert_eq!(evidence.usage[0].output_tokens, Some(5));
+    assert_eq!(evidence.turns[0].usage_ids.len(), 1);
+}
+
+#[test]
+fn supported_harnesses_exclude_hidden_reasoning_and_link_tools() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (provider, filename) in [
+        (Provider::CopilotCli, "copilot-cli.jsonl"),
+        (Provider::VscodeChat, "vscode-chat.jsonl"),
+        (Provider::ClaudeCode, "claude.jsonl"),
+        (Provider::GeminiCli, "gemini.json"),
+    ] {
+        let path = root.join(filename);
+        let session = session_metadata(&path, provider, true).unwrap();
+        assert_eq!(session.created_source, "session record");
+        let doc = inspector::open(session, None, None, Some("o200k_base".into())).unwrap();
+        let page = doc.page(None, "all", "", 0);
+        assert_eq!(page.stats.tool_calls.count, 1, "{filename}");
+        assert_eq!(page.stats.turns.count, 1, "{filename}");
+        let output = serde_json::to_string(&page).unwrap();
+        assert!(!output.contains("SYNTHETIC-HIDDEN-REASONING"));
+        assert!(!output.contains("SYNTHETIC-PROTECTED-CONTENT"));
+        if provider == Provider::VscodeChat {
+            assert_eq!(doc.session.title, "Synthetic saved chat");
+        }
+        if provider != Provider::VscodeChat {
+            assert!(
+                page.cards
+                    .iter()
+                    .any(|card| card.kind == "tool_result" && !card.related.is_empty())
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_tool_discovery_and_configuration_are_metadata_only() {
+    let fixture = r#"{"type":"session_meta","payload":{"id":"synthetic"}}
+{"type":"response_item","payload":{"type":"additional_tools","role":"developer","tools":[{"name":"example","description":"SYNTHETIC-PROTECTED-SCHEMA","tools":[{"name":"read","description":"SYNTHETIC-PRIVATE"}]}]}}
+{"type":"response_item","payload":{"type":"configuration_update","reasoning":{"effort":"high"}}}
+{"type":"response_item","payload":{"type":"compaction","encrypted_content":"SYNTHETIC-ENCRYPTED"}}
+"#;
+    let evidence = parse_codex(Cursor::new(fixture), Path::new("fixture.jsonl")).unwrap();
+    assert_eq!(evidence.items[0].label, "example.read");
+    assert_eq!(evidence.items[0].state, State::Discovered);
+    assert_eq!(evidence.items[1].kind, Kind::Configuration);
+    assert_eq!(evidence.items[2].kind, Kind::Compaction);
+    assert!(
+        !serde_json::to_string(&evidence)
+            .unwrap()
+            .contains("SYNTHETIC-PROTECTED")
+    );
+}

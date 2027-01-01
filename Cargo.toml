@@ -1,6 +1,6 @@
 [package]
 name = "context-unfold"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -10,6 +10,7 @@ description = "Local-first evidence core for Context Unfold"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 tiktoken-rs = "=0.7.0"
 toml = "0.8"
 

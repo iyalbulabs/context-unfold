@@ -1,0 +1,7 @@
+{"type":"session.start","id":"start","timestamp":"2027-01-01T00:00:00Z","data":{"sessionId":"cli-test","startTime":"2027-01-01T00:00:00Z","selectedModel":"gpt-5","context":{"cwd":"/synthetic"}}}
+{"type":"instruction.update","id":"instruction","data":{"name":"Configured rule","content":"SYNTHETIC-PROTECTED-CONTENT"}}
+{"type":"assistant.turn_start","id":"turn","data":{"turnId":"turn-1"}}
+{"type":"assistant.message","id":"message","data":{"turnId":"turn-1","content":"hello world","reasoningText":"SYNTHETIC-HIDDEN-REASONING"}}
+{"type":"tool.execution_start","id":"call","data":{"turnId":"turn-1","toolCallId":"tool-1","toolName":"read_file","arguments":{"path":"guide.md"}}}
+{"type":"tool.execution_complete","id":"result","data":{"turnId":"turn-1","toolCallId":"tool-1","result":{"content":"hello world"}}}
+{"type":"session.usage_record","id":"usage","data":{"apiCallIdFromUsageId":"request-1","usage":{"inputTokens":100,"outputTokens":10,"cacheReadTokens":20,"model":"gpt-5"}}}

@@ -1,4 +1,5 @@
 //! Chronological projections and scoped, distinct-record measurements.
+mod harness;
 use crate::{
     Evidence, Item, Kind, Measurement, Source, baseline,
     catalog::{self, Provider, Session},
@@ -108,6 +109,7 @@ fn name(kind: &Kind) -> &'static str {
         Kind::ToolResult => "tool_result",
         Kind::Message => "message",
         Kind::Compaction => "compaction",
+        Kind::Configuration => "configuration",
     }
 }
 fn state_name(state: &crate::State) -> &'static str {
@@ -181,6 +183,8 @@ pub fn current_baseline(
         path: workspace.to_owned(),
         workspace: Some(workspace.to_owned()),
         modified_ms: None,
+        created_ms: None,
+        created_source: "unknown",
         timestamp: None,
         parent_id: None,
         coverage: "configured",
@@ -234,8 +238,14 @@ pub fn open(
     encoding: Option<String>,
 ) -> io::Result<Document> {
     catalog::regular_file(&session.path)?;
-    if session.provider == Provider::Copilot {
-        return open_copilot(session, encoding);
+    match session.provider {
+        Provider::Copilot => return open_copilot(session, encoding),
+        Provider::CopilotCli => return harness::copilot_cli(session, encoding),
+        Provider::VscodeChat => return harness::vscode_chat(session, encoding),
+        Provider::ClaudeCode => return harness::claude(session, encoding),
+        Provider::GeminiCli => return harness::gemini(session, encoding),
+        Provider::Codex => {}
+        _ => return Ok(harness::opaque(session, encoding)),
     }
     let observed = codex_session(&session.path)?;
     let mut diagnostics: Vec<_> = observed
@@ -315,7 +325,11 @@ pub fn open(
             input: Some(usage.input_tokens),
             output: usage.output_tokens,
             cached: usage.cached_input_tokens,
-            scope: "Trace usage event · request item set unknown",
+            scope: if usage.coverage == "response" {
+                "Reported Codex response · request item set unknown"
+            } else {
+                "Trace usage event · request item set unknown"
+            },
         });
         cards.push(card);
     }

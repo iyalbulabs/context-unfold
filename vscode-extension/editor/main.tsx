@@ -7,7 +7,7 @@ const vscode = acquireVsCodeApi();
 type Measurement = { tokens: number | null; characters: number; bytes: number; tokenizer: string | null };
 type Metric = { count: number; known_tokens: number | null; unknown: number };
 type Stats = Record<'instructions' | 'skills' | 'tool_calls' | 'agents' | 'turns', Metric>;
-type Session = { id: string; title: string; provider: string; path: string; workspace: string | null; coverage: string };
+type Session = { id: string; title: string; provider: string; path: string; workspace: string | null; coverage: string; created_ms: number | null; created_source: string };
 type Card = { id: string; kind: string; label: string; state: string; source: { path: string; line: number | null }; reference: string | null; scope: string; timestamp: string | null; model: string | null; group: string; request: string | null; preview: string | null; measurement: Measurement | null; related: string[]; child_id: string | null; spawn: boolean; usage: { input: number | null; output: number | null; cached: number | null; scope: string } | null };
 type Page = { cards: Card[]; stats: Stats; scopes: { id: string; title: string }[]; rail: { label: string; kind: string; state: string; count: number }[]; total: number; known_text_tokens: number | null; unknown_text_items: number; next: number | null };
 type Capture = { session: Session; page: Page; diagnostics?: string[]; branch?: string };
@@ -32,7 +32,7 @@ function request<T>(data: Record<string, unknown>): Promise<T> {
   });
 }
 const number = (value: number | null | undefined) => value == null ? '—' : value.toLocaleString();
-const kindName = (kind: string) => ({ instruction: 'Instruction', skill: 'Skill', tool_definition: 'Tool configuration', tool_call: 'Tool call', tool_result: 'Tool result', message: 'Message', agent: 'Agent', request: 'Request', usage: 'Usage', compaction: 'Compaction', memory: 'Memory', file: 'File', turn: 'Turn' } as Record<string, string>)[kind] || kind;
+const kindName = (kind: string) => ({ instruction: 'Instruction', skill: 'Skill', tool_definition: 'Tool configuration', tool_call: 'Tool call', tool_result: 'Tool result', message: 'Message', agent: 'Agent', request: 'Request', usage: 'Usage', compaction: 'Compaction', configuration: 'Configuration', memory: 'Memory', file: 'File', turn: 'Turn' } as Record<string, string>)[kind] || kind;
 function formatTime(value: string | null) {
   if (!value) return 'Time unavailable';
   const date = /^\d{16,}$/.test(value) ? new Date(Number(BigInt(value) / 1000000n)) : new Date(value);
@@ -139,7 +139,7 @@ function Timeline({ capture, nested = false, ancestry }: { capture: Capture; nes
   return <div class={'timeline ' + (nested ? 'nested' : '')}>
     <div class="sticky">
       {!nested && <div class="session-heading"><div><p class="eyebrow">CONTEXT UNFOLD / {capture.session.provider.toUpperCase()}</p><h1>{capture.session.title}</h1></div><span class="coverage">{capture.session.coverage} coverage</span></div>}
-      {!nested && <div class="location"><span>Record</span><span title={capture.session.path}>{capture.session.coverage === "configured" ? "Current configuration · no session record" : capture.session.path}</span><span>Workspace</span><span title={capture.session.workspace || ''}>{capture.session.workspace || 'Unavailable in record'}</span></div>}
+      {!nested && <div class="location"><span>Record</span><span title={capture.session.path}>{capture.session.coverage === "configured" ? "Current configuration · no session record" : capture.session.path}</span><span>Workspace</span><span title={capture.session.workspace || ''}>{capture.session.workspace || 'Unavailable in record'}</span><span>Created</span><span>{capture.session.created_ms == null ? "Unknown" : new Date(capture.session.created_ms).toLocaleString() + " · " + capture.session.created_source}</span></div>}
       <StatRow stats={page.stats} filter={filter} onFilter={value => void load(scope, value)}/>
       <div class="toolbar"><label>Scope <select value={scope} onChange={event => void load(event.currentTarget.value, filter)}>{page.scopes.map(item => <option value={item.id}>{item.title}</option>)}</select></label>
         {filter && <button onClick={() => void load(scope, '')}>Clear {filter.startsWith('id:') ? 'related event' : filter.replaceAll('_', ' ')} ×</button>}
