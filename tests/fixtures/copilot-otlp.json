@@ -1,0 +1,158 @@
+{
+  "resourceSpans": [
+    {
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "0000000000000001",
+              "parentSpanId": "",
+              "name": "Synthetic Copilot",
+              "startTimeUnixNano": "1798761600000000000",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "invoke_agent"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "1798761600500000000"
+            },
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "0000000000000002",
+              "parentSpanId": "0000000000000001",
+              "name": "chat gpt-5",
+              "startTimeUnixNano": "1798761601000000000",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "gpt-5"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.input_tokens",
+                  "value": {
+                    "intValue": "100"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.output_tokens",
+                  "value": {
+                    "intValue": "20"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.cache_read.input_tokens",
+                  "value": {
+                    "intValue": "30"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "1798761601500000000"
+            },
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "0000000000000003",
+              "parentSpanId": "0000000000000001",
+              "name": "runSubagent",
+              "startTimeUnixNano": "1798761602000000000",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "execute_tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.name",
+                  "value": {
+                    "stringValue": "runSubagent"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "gpt-5"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.arguments",
+                  "value": {
+                    "stringValue": "hello world"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.result",
+                  "value": {
+                    "stringValue": "synthetic result"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "1798761602500000000"
+            },
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "0000000000000004",
+              "parentSpanId": "0000000000000003",
+              "name": "Synthetic child",
+              "startTimeUnixNano": "1798761603000000000",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "invoke_agent"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "1798761603500000000"
+            },
+            {
+              "traceId": "0123456789abcdef0123456789abcdef",
+              "spanId": "0000000000000005",
+              "parentSpanId": "0000000000000004",
+              "name": "read_file",
+              "startTimeUnixNano": "1798761604000000000",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "execute_tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.name",
+                  "value": {
+                    "stringValue": "read_file"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "gpt-5"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.arguments",
+                  "value": {
+                    "stringValue": "hello world"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "1798761604500000000"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

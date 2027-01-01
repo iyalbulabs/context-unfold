@@ -1,8 +1,8 @@
 {
   "name": "context-unfold",
   "displayName": "Context Unfold",
-  "description": "Inspect local agent context evidence, turn by turn.",
-  "version": "0.1.0",
+  "description": "Inspect agent context, step by step, inside VS Code.",
+  "version": "0.3.0",
   "publisher": "iyalbulabs",
   "license": "MIT",
   "repository": {
@@ -12,30 +12,97 @@
   "engines": {
     "vscode": "^1.96.0"
   },
-  "categories": ["Other"],
-  "main": "./extension.js",
-  "extensionKind": ["workspace"],
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/host/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onView:contextUnfold.sessions"
+  ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false
     },
     "virtualWorkspaces": false
   },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p editor/tsconfig.json && vite build",
+    "test": "node --test tests/*.test.cjs",
+    "package": "node package.mjs"
+  },
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "contextUnfold",
+          "title": "Context Unfold",
+          "icon": "media/context.svg"
+        }
+      ]
+    },
+    "views": {
+      "contextUnfold": [
+        {
+          "id": "contextUnfold.sessions",
+          "name": "Sessions"
+        }
+      ]
+    },
     "commands": [
       {
-        "command": "contextUnfold.open",
-        "title": "Context Unfold: Open Workspace"
+        "command": "contextUnfold.refresh",
+        "title": "Context Unfold: Refresh Sessions",
+        "icon": "$(refresh)"
       },
       {
-        "command": "contextUnfold.openSession",
+        "command": "contextUnfold.addFile",
+        "title": "Context Unfold: Add Session File",
+        "icon": "$(add)"
+      },
+      {
+        "command": "contextUnfold.addRoot",
+        "title": "Context Unfold: Approve Session Directory",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "contextUnfold.open",
         "title": "Context Unfold: Open Session"
       },
       {
         "command": "contextUnfold.demo",
-        "title": "Context Unfold: Open Demo"
+        "title": "Context Unfold: Open Synthetic Demo"
+      },
+      {
+        "command": "contextUnfold.clear",
+        "title": "Context Unfold: Clear Approved Sources"
+      },
+      {
+        "command": "contextUnfold.baseline",
+        "title": "Context Unfold: Open Workspace Baseline"
       }
     ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "contextUnfold.refresh",
+          "when": "view == contextUnfold.sessions",
+          "group": "navigation@1"
+        },
+        {
+          "command": "contextUnfold.addFile",
+          "when": "view == contextUnfold.sessions",
+          "group": "navigation@2"
+        },
+        {
+          "command": "contextUnfold.addRoot",
+          "when": "view == contextUnfold.sessions",
+          "group": "navigation@3"
+        }
+      ]
+    },
     "configuration": {
       "title": "Context Unfold",
       "properties": {
@@ -43,18 +110,28 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Optional explicitly authorized Codex home directory. Leave empty to inspect workspace configuration only."
+          "description": "Optional explicitly authorized Codex configuration directory."
+        },
+        "contextUnfold.encoding": {
+          "type": "string",
+          "default": "auto",
+          "enum": [
+            "auto",
+            "cl100k_base",
+            "o200k_base"
+          ],
+          "description": "Offline text tokenizer. Auto uses a known model mapping."
         }
       }
-    },
-    "menus": {
-      "editor/context": [
-        {
-          "command": "contextUnfold.openSession",
-          "when": "resourceExtname == .jsonl && isWorkspaceTrusted",
-          "group": "navigation"
-        }
-      ]
     }
+  },
+  "dependencies": {
+    "preact": "^10.27.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.96.0",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.1"
   }
 }

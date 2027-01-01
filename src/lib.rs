@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 pub mod baseline;
-pub mod server;
+pub mod catalog;
+pub mod inspector;
+pub mod worker;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -25,6 +27,7 @@ pub enum Kind {
     ToolCall,
     ToolResult,
     Message,
+    Compaction,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -37,13 +40,13 @@ pub enum State {
     Unknown,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Source {
     pub path: String,
     pub line: Option<usize>,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Measurement {
     pub characters: usize,
     pub bytes: usize,
@@ -106,6 +109,7 @@ pub struct UsageObservation {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub cached_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub coverage: &'static str,
 }
 
@@ -184,12 +188,14 @@ struct RecordPayload {
 #[derive(Deserialize)]
 struct UsageInfo {
     last_token_usage: Option<ReportedUsage>,
+    total_token_usage: Option<ReportedUsage>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 struct ReportedUsage {
     input_tokens: u64,
     cached_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
 }
 
 pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence> {
@@ -199,6 +205,7 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
     let mut calls = HashMap::<String, Option<String>>::new();
     let mut current_turn = None;
     let mut model = None;
+    let mut last_total = None;
     let mut line = 0;
     loop {
         let mut bytes = Vec::new();
@@ -295,11 +302,16 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                 }
             }
             (Some("event_msg"), Some("token_count")) => {
-                if let Some(usage) = record
-                    .payload
-                    .and_then(|payload| payload.info)
-                    .and_then(|info| info.last_token_usage)
-                {
+                if let Some(info) = record.payload.and_then(|payload| payload.info) {
+                    if info.total_token_usage.is_some() && info.total_token_usage == last_total {
+                        continue;
+                    }
+                    if info.total_token_usage.is_some() {
+                        last_total = info.total_token_usage;
+                    }
+                    let Some(usage) = info.last_token_usage else {
+                        continue;
+                    };
                     let id = format!("usage:{line}");
                     if let Some(turn) = current_turn {
                         evidence.turns[turn].usage_ids.push(id.clone());
@@ -313,6 +325,7 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                         cached_input_tokens: usage
                             .cached_input_tokens
                             .filter(|cached| *cached <= usage.input_tokens),
+                        output_tokens: usage.output_tokens,
                         coverage: "partial",
                     });
                 }
@@ -376,6 +389,25 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                     measurement: None,
                     model: model.clone(),
                     record_hash: Some(format!("{:x}", Sha256::digest(&bytes))),
+                });
+            }
+            (Some("compacted"), _) => {
+                let id = format!("item:{line}");
+                if let Some(turn) = current_turn {
+                    evidence.turns[turn].item_ids.push(id.clone());
+                }
+                evidence.items.push(Item {
+                    id,
+                    label: "Context compaction".into(),
+                    kind: Kind::Compaction,
+                    state: State::ObservedAction,
+                    source: source(path, Some(line)),
+                    scope: path.to_string_lossy().into_owned(),
+                    timestamp: record.timestamp,
+                    content_hash: None,
+                    measurement: None,
+                    model: model.clone(),
+                    record_hash: None,
                 });
             }
             (Some("event_msg" | "response_item"), _) => {}
@@ -442,9 +474,18 @@ pub fn tool_preview(item: &Item, encoding: Option<&str>) -> io::Result<Option<Te
     if bytes.len() > MAX_RECORD_BYTES || format!("{:x}", Sha256::digest(&bytes)) != expected_hash {
         return Ok(None);
     }
-    let Ok(record) = serde_json::from_slice::<ToolTextRecord>(&bytes) else {
-        return Ok(None);
-    };
+    Ok(preview_record(item, &bytes, encoding))
+}
+
+pub(crate) fn preview_record(
+    item: &Item,
+    bytes: &[u8],
+    encoding: Option<&str>,
+) -> Option<TextPreview> {
+    if !matches!(item.kind, Kind::ToolCall | Kind::ToolResult | Kind::Message) {
+        return None;
+    }
+    let record = serde_json::from_slice::<ToolTextRecord>(bytes).ok()?;
     let text = if item.kind == Kind::ToolCall {
         record.payload.arguments.or(record.payload.input)
     } else if item.kind == Kind::ToolResult {
@@ -464,15 +505,13 @@ pub fn tool_preview(item: &Item, encoding: Option<&str>) -> io::Result<Option<Te
             }
         })
     };
-    let Some(text) = text else {
-        return Ok(None);
-    };
+    let text = text?;
     let (visible, redacted) = baseline::redact(&text);
     let encoding =
         encoding.or_else(|| item.model.as_deref().and_then(baseline::encoding_for_model));
-    Ok(Some(TextPreview {
+    Some(TextPreview {
         text: visible,
         redacted,
         measurement: (!redacted).then(|| measure_text(&text, encoding)),
-    }))
+    })
 }

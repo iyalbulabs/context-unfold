@@ -1,71 +1,51 @@
 # Context Unfold
 
-**See what your agent sees, turn by turn.**
+**Understand your agent’s context, step by step, inside VS Code.**
 
-Context Unfold is a free, MIT-licensed, local-first context debugger by Iyalbu Labs. Inspect current configuration and existing session evidence, follow relationships back to their sources, and count accessible text with an offline tokenizer.
+Context Unfold is a free, MIT-licensed, local-first context session inspector by Iyalbu Labs. It reads explicitly approved local session evidence and current workspace configuration without starting coding agents or making model requests.
 
-Target UX: **native VS Code session sidebar → Context Unfold editor → chronological context cards**. A compact stats header summarizes instructions, skills, tool calls, agents and turns with known text token subtotals. Subagent flows expand inline at their spawn event. Every observed relationship has source evidence; historical capture and request inclusion may be incomplete.
+The v0.3 flow is **native VS Code session sidebar → reusable editor → chronological evidence cards**. The editor shows scoped counts and known text token subtotals, with inline child-agent branches and a compact skills/tool rail. See the [v0.3 specification](docs/SPEC.md).
 
-## Status
+## Install locally
 
-Specification v0.3 · VS Code-first design target; the existing runnable v0.2 prototype remains available while the new layout and adapters are implemented. [Read the specification](docs/SPEC.md). The Codex rollout adapter supports the event types listed below. Full request envelopes and provider-side context are generally unavailable in rollout files.
-
-## Try the synthetic demo
-
-Install Rust 1.85 or newer and clone this repository.
-
-```sh
-cargo run --locked -- serve tests/fixtures/workspace tests/fixtures/demo-session.jsonl
-```
-
-Open the printed loopback URL in your browser. Select the startup baseline or the synthetic session, then click individual turns, usage events, nodes and relationships. The demo is entirely synthetic and makes no agent calls.
-
-## Inspect your own workspace
-
-```sh
-cargo run --locked -- serve /path/to/workspace --codex-home ~/.codex --session-dir ~/.codex/sessions
-```
-
-You can also pass specific authorized JSONL files instead of a session directory, provide additional `--workspace <dir>` arguments, or choose an explicit `--encoding o200k_base` or `--encoding cl100k_base` for offline text counting. Codex home discovery is opt-in. Session directories are enumerated for filenames and records are parsed only when a session is selected.
-
-For machine-readable JSON:
-
-```sh
-cargo run --locked -- baseline /path/to/workspace --codex-home ~/.codex
-cargo run --locked -- session /path/to/session.jsonl
-```
-
-Stop the server with Ctrl+C. The server binds to an ephemeral port on `127.0.0.1` and serves bundled assets. It has no cloud account, inference service, CDN or persistence layer.
-
-## VS Code extension
-
-The current prototype opens the debugger in an editor tab. The v0.3 target adds a native Context Unfold Activity Bar session tree that can be moved to the Secondary Sidebar. Build and install a local VSIX for your platform:
+Requires Rust 1.85+, Node 22+, and desktop VS Code 1.96+.
 
 ```sh
 cargo build --release --locked
-node vscode-extension/package.mjs
-code --install-extension target/context-unfold-linux-x64.vsix
+cd vscode-extension
+npm ci
+npm run build
+npm run package
+cd ..
+code --install-extension target/context-unfold-linux-x64-v0.3.vsix --force
 ```
 
-Use the Command Palette and select **Context Unfold: Open Demo**, **Open Workspace**, or **Open Session**. The demo uses bundled synthetic records. The example VSIX filename is for Linux x64; the packager prints the filename for the current platform.
+The Linux x64 filename is an example; the packaging command prints the platform-specific VSIX location.
 
-## Evidence and coverage
+In VS Code, select the **Context Unfold** Activity Bar icon. You can move its view to the Secondary Sidebar using VS Code's standard layout controls.
 
-| Surface | Supported |
+- **Refresh Sessions** updates the scoped catalog.
+- **Add Session File** imports explicitly chosen Codex JSONL or Copilot Agent Debug Log OTLP JSON exports.
+- **Approve Session Directory** lists supported records under an explicitly chosen root. Codex discovery looks for rollout filenames and filters by the active workspace; Copilot exports without workspace metadata are labeled unverified.
+- **Open Workspace Baseline** shows the current applicable instructions and configured skills/tools before a session exists.
+- **Open Synthetic Demo** adds bundled synthetic Codex parent/child and Copilot export examples.
+
+Optionally set `contextUnfold.codexHome` to an explicitly approved configuration directory. Sources are stored in workspace-local extension state and can be cleared with **Clear Approved Sources**. No agent needs to be running.
+
+## Evidence coverage
+
+| Surface | Implemented |
 | --- | --- |
-| Baseline | Selected working directory's Git-root instruction chain, optional Codex home instructions, configured fallback names, conventional skill directories, MCP server declarations, explicit memory configuration |
-| Skills | Local descriptor frontmatter measurement and preview, with unknown loaded/included state |
-| File references | Relative Markdown links in instruction files, with source line evidence; referenced file content is not automatically opened |
-| Codex rollout | Session metadata, turn boundaries, user/assistant message metadata, function/custom tool calls and outputs, call-ID relationships, turn model and reported usage events |
-| Token estimates | Embedded `cl100k_base` and `o200k_base` BPE via pinned tiktoken-rs, Unicode character count, UTF-8 bytes, and cached-input subset from reported usage |
-| Comparison | Previous-turn observed actions and current-only observations; absence from partial records leaves inclusion unknown |
-| Inspector | Source file/line, scope, state, timestamp, model, measurements and explicit source previews |
+| Discovery | Approved files/directories, provider/workspace native tree, file modification times, explicit Codex thread/parent metadata. Copilot export filenames are cataloged without reading bodies until selection. |
+| Startup | Current workspace instruction chain, skill frontmatter, MCP declarations, configured memory, relative Markdown references; historical inclusion remains unknown. |
+| Codex rollout | Explicit turn boundaries, messages, function/custom tool calls and results, compaction markers, model, usage observations, call-ID links and explicit spawn-result/child-thread linkage. |
+| Copilot OTLP | Supported `gen_ai.operation.name` trace spans for chat requests, tool invocations and agent invocations, scalar usage/model/tool fields, span parentage for subagents. Debug log variants without these fields remain unsupported. |
+| Text accounting | Embedded tiktoken-rs BPE for known cl100k/o200k model mappings, exact character/byte counts, safe short excerpts, explicit previews, distinct scoped totals. Redacted and opaque bodies remain unknown. |
+| Editor | Native session tree, sticky scope metrics, chronological cards, inline child branches, source references, related-event links, incremental 60-card pages and skills/tools filter rail. |
 
-Configuration items are possible inputs, and full-file counts may exceed what an agent actually loads. A reported usage event provides total input and optional cached input; the rollout does not necessarily establish its request item set. No tokens are attributed to a request without inclusion evidence. Unknown models and opaque text have unavailable token counts. Tool and message bodies are fetched only through explicit preview, and sensitive-pattern matches are redacted. When redaction affects a tool/message body, original-text counts remain unavailable. Redaction is conservative and heuristic; review any evidence before sharing it.
+The adapter never fabricates request context from chronological proximity. Provider-reported usage is shown separately from isolated known text counts. Copilot user-turn boundaries and Codex full request envelopes can be unavailable. Child text is scoped separately; missing child traces are marked unavailable. Real-session compatibility requires consented-record validation before broad compatibility claims. The bundled demo and test records are synthetic.
 
-The adapter uses a bounded JSONL reader and ignores provider/developer messages and hidden reasoning. Unknown or malformed records do not become invented context. It never starts an agent, calls a model, executes MCP commands or mutates the source files. It handles only explicitly selected files and directories. Child-session files are selected individually.
-
-Reference surfaces: [Codex instructions](https://developers.openai.com/codex/guides/agents-md), [skills](https://developers.openai.com/codex/skills), [configuration](https://developers.openai.com/codex/config-reference), [Codex protocol source](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs), [tiktoken model mapping](https://github.com/openai/tiktoken/blob/main/tiktoken/model.py).
+Text previews omit common sensitive patterns conservatively. Provider/developer messages and private reasoning are excluded. A bounded local Rust subprocess uses private JSON-lines stdio, with no HTTP listener, cloud service, or persistence layer. Approved session files are read-only; selected files above 128 MiB are rejected visibly.
 
 ## Development
 
@@ -74,12 +54,16 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
-node --check web/app.js
-node tests/browser-smoke.mjs # requires Node 22+ and Chrome
+cd vscode-extension
+npm ci
+npm run build
+npm test
 ```
 
-The tests include synthetic JSONL, Unicode and code token accounting, incomplete/unsupported records, source links, redaction, changed source files, scoped configuration and API access controls. Actual-session compatibility must be validated against consented records before broad support claims. Claude Code remains a subsequent adapter.
+The tests exercise reproducible source mapping, Unicode and code counts, invalid/truncated input, explicit child linkage, OTLP spans, scoped counters, private worker requests and incremental paging of a generated 5,000-action session. On the development machine, the release worker returned the first 60-card page of that synthetic fixture in approximately 0.7 seconds; the Node integration harness and worker peaked at approximately 75 MiB RSS. These are local synthetic measurements, not general production performance claims.
+
+Reference surfaces: [VS Code Tree View](https://code.visualstudio.com/api/extension-guides/tree-view), [VS Code Webviews](https://code.visualstudio.com/api/extension-guides/webview), [Copilot Agent Debug Logs](https://github.com/microsoft/vscode-docs/blob/main/docs/agents/agent-troubleshooting/chat-debug-view.md), [Copilot telemetry spans](https://github.com/microsoft/vscode/blob/main/extensions/copilot/docs/monitoring/agent_monitoring.md), [Codex protocol](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs), [tiktoken](https://github.com/openai/tiktoken).
 
 ## Contributing
 
-Fork, open a focused pull request and use sanitized fixtures. Main is protected; the administrator may bypass PR requirements during initial development. MIT licensed, no CLA. See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE).
+Fork, open a focused pull request and use sanitized fixtures. See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE).

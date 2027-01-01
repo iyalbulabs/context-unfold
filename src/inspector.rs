@@ -1,0 +1,876 @@
+//! Chronological projections and scoped, distinct-record measurements.
+use crate::{
+    Evidence, Item, Kind, Measurement, Source, baseline,
+    catalog::{self, Provider, Session},
+    codex_session, measure_text, preview_record, tool_preview,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{self, BufRead, BufReader, Read},
+    path::Path,
+};
+
+const PAGE_SIZE: usize = 60;
+const MAX_PREVIEW_CHARS: usize = 220;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Usage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached: Option<u64>,
+    pub scope: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Card {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub state: String,
+    pub source: Source,
+    pub reference: Option<String>,
+    pub scope: String,
+    pub timestamp: Option<String>,
+    pub model: Option<String>,
+    pub group: String,
+    pub request: Option<String>,
+    pub preview: Option<String>,
+    pub measurement: Option<Measurement>,
+    pub related: Vec<String>,
+    pub child_id: Option<String>,
+    pub spawn: bool,
+    pub usage: Option<Usage>,
+    #[serde(skip)]
+    detail: Option<String>,
+    #[serde(skip)]
+    item_index: Option<(bool, usize)>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Metric {
+    pub count: usize,
+    pub known_tokens: Option<u64>,
+    pub unknown: usize,
+}
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Stats {
+    pub instructions: Metric,
+    pub skills: Metric,
+    pub tool_calls: Metric,
+    pub agents: Metric,
+    pub turns: Metric,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Scope {
+    pub id: String,
+    pub title: String,
+}
+#[derive(Debug, Serialize)]
+pub struct Page<'a> {
+    pub cards: Vec<&'a Card>,
+    pub stats: Stats,
+    pub scopes: Vec<Scope>,
+    pub rail: Vec<RailItem>,
+    pub total: usize,
+    pub known_text_tokens: Option<u64>,
+    pub unknown_text_items: usize,
+    pub next: Option<usize>,
+}
+#[derive(Debug, Serialize)]
+pub struct RailItem {
+    pub label: String,
+    pub kind: String,
+    pub state: String,
+    pub count: usize,
+}
+
+pub struct Document {
+    pub session: Session,
+    pub cards: Vec<Card>,
+    pub diagnostics: Vec<String>,
+    baseline: Evidence,
+    observed: Evidence,
+    encoding: Option<String>,
+    pub inline_children: HashMap<String, Vec<Card>>,
+}
+
+fn name(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Instruction => "instruction",
+        Kind::Skill => "skill",
+        Kind::ToolDefinition => "tool_definition",
+        Kind::Memory => "memory",
+        Kind::File => "file",
+        Kind::ToolCall => "tool_call",
+        Kind::ToolResult => "tool_result",
+        Kind::Message => "message",
+        Kind::Compaction => "compaction",
+    }
+}
+fn state_name(state: &crate::State) -> &'static str {
+    match state {
+        crate::State::Configured => "configured",
+        crate::State::Discovered => "discovered",
+        crate::State::ObservedAction => "observed",
+        crate::State::Included => "included",
+        crate::State::Unknown => "unknown",
+    }
+}
+fn excerpt(text: &str) -> String {
+    let chars: String = text.chars().take(MAX_PREVIEW_CHARS).collect();
+    if text.chars().count() > MAX_PREVIEW_CHARS {
+        chars + "…"
+    } else {
+        chars
+    }
+}
+fn empty_card(id: String, kind: &str, label: String, source: Source, group: String) -> Card {
+    Card {
+        id,
+        kind: kind.into(),
+        label,
+        state: "observed".into(),
+        scope: source.path.clone(),
+        source,
+        reference: None,
+        timestamp: None,
+        model: None,
+        group,
+        request: None,
+        preview: None,
+        measurement: None,
+        related: Vec::new(),
+        child_id: None,
+        spawn: false,
+        usage: None,
+        detail: None,
+        item_index: None,
+    }
+}
+fn item_card(item: &Item, index: usize, baseline: bool, group: String) -> Card {
+    let mut card = empty_card(
+        item.id.clone(),
+        name(&item.kind),
+        item.label.clone(),
+        item.source.clone(),
+        group,
+    );
+    card.state = state_name(&item.state).into();
+    card.scope = item.scope.clone();
+    card.timestamp = item.timestamp.clone();
+    card.model = item.model.clone();
+    card.measurement = item.measurement.clone();
+    card.item_index = Some((baseline, index));
+    card.spawn = item.kind == Kind::ToolCall && item.label == "spawn_agent";
+    card
+}
+
+pub fn current_baseline(
+    workspace: &Path,
+    home: Option<&Path>,
+    encoding: Option<String>,
+) -> io::Result<Document> {
+    let baseline = baseline::discover(workspace, home, encoding.as_deref())?;
+    let session = Session {
+        provider: Provider::Codex,
+        id: format!("baseline:{}", workspace.display()),
+        title: "Current workspace baseline".into(),
+        path: workspace.to_owned(),
+        workspace: Some(workspace.to_owned()),
+        modified_ms: None,
+        timestamp: None,
+        parent_id: None,
+        coverage: "configured",
+        imported: true,
+    };
+    let cards = baseline
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let mut card = item_card(item, index, true, "Startup · current configuration".into());
+            if let Ok(Some(text)) = baseline::instruction_preview(item) {
+                card.preview = Some(excerpt(&text));
+            }
+            card.related = baseline
+                .relationships
+                .iter()
+                .filter_map(|rel| {
+                    if rel.source_id == item.id {
+                        Some(rel.target_id.clone())
+                    } else if rel.target_id == item.id {
+                        Some(rel.source_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            card
+        })
+        .collect();
+    let diagnostics = baseline
+        .diagnostics
+        .iter()
+        .map(|d| format!("{} · {}", d.source.path, d.message))
+        .collect();
+    Ok(Document {
+        session,
+        cards,
+        diagnostics,
+        baseline,
+        observed: Evidence::default(),
+        encoding,
+        inline_children: HashMap::new(),
+    })
+}
+
+pub fn open(
+    session: Session,
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+    encoding: Option<String>,
+) -> io::Result<Document> {
+    catalog::regular_file(&session.path)?;
+    if session.provider == Provider::Copilot {
+        return open_copilot(session, encoding);
+    }
+    let observed = codex_session(&session.path)?;
+    let mut diagnostics: Vec<_> = observed
+        .diagnostics
+        .iter()
+        .map(|d| {
+            format!(
+                "{}:{} · {}",
+                d.source.path,
+                d.source.line.unwrap_or_default(),
+                d.message
+            )
+        })
+        .collect();
+    // Baseline is current configuration, not historical inclusion. A session's
+    // recorded cwd is metadata, never authorization to read an arbitrary folder.
+    let baseline = if let Some(workspace) = workspace {
+        match baseline::discover(workspace, home, encoding.as_deref()) {
+            Ok(evidence) => evidence,
+            Err(_) => {
+                diagnostics.push("Current workspace baseline unavailable".into());
+                Evidence::default()
+            }
+        }
+    } else {
+        Evidence::default()
+    };
+    let mut cards = Vec::new();
+    for (index, item) in baseline.items.iter().enumerate() {
+        let mut card = item_card(item, index, true, "Startup · current configuration".into());
+        if let Ok(Some(text)) = baseline::instruction_preview(item) {
+            card.preview = Some(excerpt(&text));
+        }
+        cards.push(card);
+    }
+    let baseline_count = cards.len();
+    let mut groups = HashMap::new();
+    for (index, turn) in observed.turns.iter().enumerate() {
+        let group = format!("Turn {}", index + 1);
+        for id in turn.item_ids.iter().chain(turn.usage_ids.iter()) {
+            groups.insert(id.clone(), group.clone());
+        }
+        cards.push(empty_card(
+            turn.id.clone(),
+            "turn",
+            group.clone(),
+            turn.source.clone(),
+            group,
+        ));
+    }
+    let mut by_line = HashMap::new();
+    for (index, item) in observed.items.iter().enumerate() {
+        let group = groups
+            .get(&item.id)
+            .cloned()
+            .unwrap_or_else(|| "Observed startup / ungrouped".into());
+        if let Some(line) = item.source.line {
+            by_line.insert(line, cards.len());
+        }
+        cards.push(item_card(item, index, false, group));
+    }
+    for usage in &observed.usage {
+        let group = groups
+            .get(&usage.id)
+            .cloned()
+            .unwrap_or_else(|| "Observed startup / ungrouped".into());
+        let mut card = empty_card(
+            usage.id.clone(),
+            "usage",
+            "Reported usage observation".into(),
+            usage.source.clone(),
+            group,
+        );
+        card.timestamp = usage.timestamp.clone();
+        card.model = usage.model.clone();
+        card.usage = Some(Usage {
+            input: Some(usage.input_tokens),
+            output: usage.output_tokens,
+            cached: usage.cached_input_tokens,
+            scope: "Trace usage event · request item set unknown",
+        });
+        cards.push(card);
+    }
+    let index_by_id: HashMap<_, _> = cards
+        .iter()
+        .enumerate()
+        .map(|(index, card)| (card.id.clone(), index))
+        .collect();
+    for relation in baseline
+        .relationships
+        .iter()
+        .chain(observed.relationships.iter())
+    {
+        if let (Some(&from), Some(&to)) = (
+            index_by_id.get(&relation.source_id),
+            index_by_id.get(&relation.target_id),
+        ) {
+            cards[from].related.push(relation.target_id.clone());
+            cards[to].related.push(relation.source_id.clone());
+        }
+    }
+    // Second sequential pass only over the explicitly selected file. Decode
+    // known user/assistant/tool text, screen sensitive content, retain excerpts.
+    let mut reader = BufReader::new(File::open(&session.path)?);
+    let mut line = 0;
+    loop {
+        let mut bytes = Vec::new();
+        if reader
+            .by_ref()
+            .take(4 * 1024 * 1024 + 1)
+            .read_until(b'\n', &mut bytes)?
+            == 0
+        {
+            break;
+        }
+        line += 1;
+        if bytes.len() > 4 * 1024 * 1024 {
+            if !bytes.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
+            continue;
+        }
+        let Some(&index) = by_line.get(&line) else {
+            continue;
+        };
+        let Some((_, item_index)) = cards[index].item_index else {
+            continue;
+        };
+        if let Some(preview) =
+            preview_record(&observed.items[item_index], &bytes, encoding.as_deref())
+        {
+            cards[index].preview = Some(excerpt(&preview.text));
+            cards[index].measurement = preview.measurement;
+            if cards[index].kind == "tool_result" {
+                let spawn = cards[index]
+                    .related
+                    .iter()
+                    .filter_map(|id| index_by_id.get(id))
+                    .copied()
+                    .find(|&i| cards[i].spawn);
+                if let Some(spawn) = spawn {
+                    // Explicit child ID from a recognized spawn result, never
+                    // inferred from chronology or a shared root session ID.
+                    #[derive(Deserialize)]
+                    struct SpawnResult {
+                        agent_id: String,
+                    }
+                    if let Some(result) = serde_json::from_slice::<crate::ToolTextRecord>(&bytes)
+                        .ok()
+                        .and_then(|record| record.payload.output)
+                        .and_then(|text| serde_json::from_str::<SpawnResult>(&text).ok())
+                    {
+                        if !result.agent_id.is_empty() {
+                            cards[spawn].child_id = Some(result.agent_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cards[baseline_count..].sort_by_key(|card| card.source.line.unwrap_or_default());
+    Ok(Document {
+        session,
+        cards,
+        diagnostics,
+        baseline,
+        observed,
+        encoding,
+        inline_children: HashMap::new(),
+    })
+}
+
+fn add_metric(metric: &mut Metric, measurement: Option<&Measurement>) {
+    metric.count += 1;
+    match measurement.and_then(|m| m.tokens) {
+        Some(tokens) => {
+            metric.known_tokens = Some(metric.known_tokens.unwrap_or_default() + tokens)
+        }
+        None => metric.unknown += 1,
+    }
+}
+
+fn stats(cards: &[&Card]) -> Stats {
+    let mut result = Stats::default();
+    let mut identities = HashSet::new();
+    let mut agent_ids = HashSet::new();
+    let mut turns = HashSet::new();
+    for card in cards {
+        match card.kind.as_str() {
+            "instruction" | "skill" => {
+                if identities.insert((
+                    card.kind.as_str(),
+                    card.source.path.as_str(),
+                    card.label.as_str(),
+                )) {
+                    let metric = if card.kind == "instruction" {
+                        &mut result.instructions
+                    } else {
+                        &mut result.skills
+                    };
+                    add_metric(metric, card.measurement.as_ref());
+                }
+            }
+            "tool_call" => add_metric(&mut result.tool_calls, card.measurement.as_ref()),
+            _ => {}
+        }
+        if let Some(child) = &card.child_id {
+            if agent_ids.insert(child) {
+                add_metric(&mut result.agents, None);
+            }
+        }
+        if card.kind == "turn" && turns.insert(&card.group) {
+            add_metric(&mut result.turns, None);
+        }
+    }
+    // Turn totals measure distinct accessible records in observed turns, without
+    // treating the turn marker itself as an unknown body.
+    if result.turns.count > 0 {
+        result.turns.unknown = 0;
+        for card in cards.iter().filter(|card| {
+            card.group.starts_with("Turn ") && !matches!(card.kind.as_str(), "turn" | "usage")
+        }) {
+            match card.measurement.as_ref().and_then(|m| m.tokens) {
+                Some(tokens) => {
+                    result.turns.known_tokens =
+                        Some(result.turns.known_tokens.unwrap_or_default() + tokens)
+                }
+                None => result.turns.unknown += 1,
+            }
+        }
+    }
+    result
+}
+
+impl Document {
+    pub fn page(&self, branch: Option<&str>, scope: &str, filter: &str, offset: usize) -> Page<'_> {
+        let cards = branch
+            .and_then(|id| self.inline_children.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&self.cards);
+        let scoped: Vec<_> = cards
+            .iter()
+            .filter(|card| {
+                scope == "all" || card.group == scope || card.request.as_deref() == Some(scope)
+            })
+            .collect();
+        let mut scopes = vec![Scope {
+            id: "all".into(),
+            title: "Selected session".into(),
+        }];
+        let mut seen = HashSet::new();
+        let mut rail = std::collections::BTreeMap::<(&str, &str, &str), usize>::new();
+        for card in cards {
+            if seen.insert(card.group.as_str()) {
+                scopes.push(Scope {
+                    id: card.group.clone(),
+                    title: card.group.clone(),
+                });
+            }
+            if let Some(request) = &card.request {
+                if seen.insert(request.as_str()) {
+                    scopes.push(Scope {
+                        id: request.clone(),
+                        title: format!("Request {}", request.chars().take(12).collect::<String>()),
+                    });
+                }
+            }
+        }
+        for card in &scoped {
+            if matches!(
+                card.kind.as_str(),
+                "skill" | "tool_call" | "tool_definition"
+            ) {
+                *rail
+                    .entry((&card.label, &card.kind, &card.state))
+                    .or_default() += 1;
+            }
+        }
+        let stats = stats(&scoped);
+        let mut known_text_tokens = None;
+        let mut unknown_text_items = 0;
+        let mut unique = HashSet::new();
+        for card in scoped
+            .iter()
+            .filter(|card| !matches!(card.kind.as_str(), "turn" | "usage" | "request" | "agent"))
+        {
+            if !unique.insert(&card.id) {
+                continue;
+            }
+            match card.measurement.as_ref().and_then(|m| m.tokens) {
+                Some(tokens) => {
+                    known_text_tokens = Some(known_text_tokens.unwrap_or_default() + tokens)
+                }
+                None => unknown_text_items += 1,
+            }
+        }
+        let filtered: Vec<_> = scoped
+            .into_iter()
+            .filter(|card| {
+                filter.is_empty()
+                    || match filter {
+                        "instructions" => card.kind == "instruction",
+                        "skills" => card.kind == "skill",
+                        "tool_calls" => card.kind == "tool_call",
+                        "agents" => card.spawn || card.child_id.is_some(),
+                        "turns" => card.group.starts_with("Turn "),
+                        name => name
+                            .strip_prefix("id:")
+                            .map_or(card.label == name, |id| card.id == id),
+                    }
+            })
+            .collect();
+        let total = filtered.len();
+        let entries = filtered.into_iter().skip(offset).take(PAGE_SIZE).collect();
+        Page {
+            cards: entries,
+            stats,
+            scopes,
+            rail: rail
+                .into_iter()
+                .map(|((label, kind, state), count)| RailItem {
+                    label: label.into(),
+                    kind: kind.into(),
+                    state: state.into(),
+                    count,
+                })
+                .collect(),
+            total,
+            known_text_tokens,
+            unknown_text_items,
+            next: (offset + PAGE_SIZE < total).then_some(offset + PAGE_SIZE),
+        }
+    }
+
+    pub fn preview(&self, branch: Option<&str>, id: &str) -> io::Result<Option<String>> {
+        let cards = branch
+            .and_then(|branch| self.inline_children.get(branch))
+            .map(Vec::as_slice)
+            .unwrap_or(&self.cards);
+        let Some(card) = cards.iter().find(|card| card.id == id) else {
+            return Ok(None);
+        };
+        if let Some((baseline, index)) = card.item_index {
+            if baseline {
+                return baseline::instruction_preview(&self.baseline.items[index]);
+            }
+            return Ok(
+                tool_preview(&self.observed.items[index], self.encoding.as_deref())?
+                    .map(|preview| preview.text),
+            );
+        }
+        Ok(card.detail.clone())
+    }
+}
+
+// OTLP JSON trace exports: decode only explicitly supported scalar attributes.
+// System prompts, input/output message arrays, and reasoning attributes are ignored.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Export {
+    resource_spans: Vec<ResourceSpans>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceSpans {
+    scope_spans: Vec<ScopeSpans>,
+}
+#[derive(Deserialize)]
+struct ScopeSpans {
+    spans: Vec<Span>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Span {
+    trace_id: String,
+    span_id: String,
+    #[serde(default)]
+    parent_span_id: String,
+    name: String,
+    start_time_unix_nano: Option<String>,
+    end_time_unix_nano: Option<String>,
+    #[serde(default)]
+    attributes: Vec<Attribute>,
+}
+#[derive(Deserialize)]
+struct Attribute {
+    key: String,
+    value: Box<serde_json::value::RawValue>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttributeValue {
+    string_value: Option<String>,
+    int_value: Option<serde_json::Value>,
+}
+impl Span {
+    fn attr(&self, key: &str) -> Option<AttributeValue> {
+        let value = self.attributes.iter().find(|attr| attr.key == key)?;
+        serde_json::from_str(value.value.get()).ok()
+    }
+    fn string(&self, key: &str) -> Option<String> {
+        self.attr(key)?.string_value
+    }
+    fn number(&self, key: &str) -> Option<u64> {
+        let value = self.attr(key)?.int_value?;
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    }
+    fn id(&self) -> String {
+        format!("{}:{}", self.trace_id, self.span_id)
+    }
+    fn parent(&self) -> String {
+        format!("{}:{}", self.trace_id, self.parent_span_id)
+    }
+}
+
+fn open_copilot(mut session: Session, encoding: Option<String>) -> io::Result<Document> {
+    let export: Export = serde_json::from_reader(BufReader::new(File::open(&session.path)?))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported Copilot OTLP JSON export",
+            )
+        })?;
+    let mut spans: Vec<_> = export
+        .resource_spans
+        .into_iter()
+        .flat_map(|resource| resource.scope_spans)
+        .flat_map(|scope| scope.spans)
+        .collect();
+    spans.sort_by_key(|span| {
+        span.start_time_unix_nano
+            .as_deref()
+            .and_then(|time| time.parse::<u64>().ok())
+            .unwrap_or_default()
+    });
+    let mut seen_spans = HashSet::new();
+    spans.retain(|span| seen_spans.insert(span.id()));
+    let operations: HashMap<_, _> = spans
+        .iter()
+        .map(|span| {
+            (
+                span.id(),
+                span.string("gen_ai.operation.name").unwrap_or_default(),
+            )
+        })
+        .collect();
+    let parents: HashMap<_, _> = spans
+        .iter()
+        .map(|span| (span.id(), span.parent()))
+        .collect();
+    let mut children = HashMap::<String, Vec<String>>::new();
+    for span in &spans {
+        if operations
+            .get(&span.id())
+            .is_some_and(|op| op == "invoke_agent")
+            && operations
+                .get(&span.parent())
+                .is_some_and(|op| op == "execute_tool")
+        {
+            children.entry(span.parent()).or_default().push(span.id());
+        }
+    }
+    fn branch_for(
+        id: &str,
+        parents: &HashMap<String, String>,
+        branches: &HashSet<String>,
+    ) -> Option<String> {
+        let mut current = id.to_owned();
+        let mut visited = HashSet::new();
+        while visited.insert(current.clone()) {
+            if branches.contains(&current) {
+                return Some(current);
+            }
+            current = parents.get(&current)?.clone();
+        }
+        None
+    }
+    let branches: HashSet<_> = children.values().flatten().cloned().collect();
+    let mut cards = Vec::new();
+    let mut inline_children = HashMap::<String, Vec<Card>>::new();
+    let mut detail_budget = 4 * 1024 * 1024;
+    for span in &spans {
+        let id = span.id();
+        let op = operations.get(&id).map(String::as_str).unwrap_or_default();
+        let kind = match op {
+            "execute_tool" => "tool_call",
+            "chat" => "request",
+            "invoke_agent" => "agent",
+            _ => continue,
+        };
+        let mut card = empty_card(
+            id.clone(),
+            kind,
+            span.string("gen_ai.tool.name")
+                .or_else(|| span.string("gen_ai.agent.name"))
+                .unwrap_or_else(|| span.name.clone()),
+            Source {
+                path: session.path.to_string_lossy().into_owned(),
+                line: None,
+            },
+            "Recorded spans".into(),
+        );
+        card.reference = Some(format!("trace {} · span {}", span.trace_id, span.span_id));
+        card.timestamp = span.start_time_unix_nano.clone();
+        card.model = span.string("gen_ai.request.model");
+        if kind == "request" {
+            card.request = Some(id.clone());
+            let input = span.number("gen_ai.usage.input_tokens");
+            let cached = span
+                .number("gen_ai.usage.cache_read.input_tokens")
+                .or_else(|| span.number("gen_ai.usage.cached_input_tokens"))
+                .filter(|cached| input.is_some_and(|input| *cached <= input));
+            card.usage = Some(Usage {
+                input,
+                output: span.number("gen_ai.usage.output_tokens"),
+                cached,
+                scope: "Recorded model request span",
+            });
+        }
+        card.child_id = children.get(&id).and_then(|ids| ids.first().cloned());
+        card.spawn = card.child_id.is_some();
+        if let Some(text) = span.string("gen_ai.tool.call.arguments") {
+            let (text, redacted) = baseline::redact(&text);
+            card.preview = Some(excerpt(&text));
+            if !redacted {
+                card.measurement = Some(measure_text(
+                    &text,
+                    encoding
+                        .as_deref()
+                        .or_else(|| card.model.as_deref().and_then(baseline::encoding_for_model)),
+                ));
+            }
+            if text.len() <= detail_budget {
+                detail_budget -= text.len();
+                card.detail = Some(text);
+            }
+        }
+        let branch = branch_for(&id, &parents, &branches);
+        let selected = if let Some(branch) = branch {
+            inline_children.entry(branch).or_default()
+        } else {
+            &mut cards
+        };
+        let extra_branches: Vec<_> = children
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .skip(1)
+            .map(|child| {
+                let mut extra = empty_card(
+                    format!("{id}:spawn:{child}"),
+                    "agent",
+                    "Additional child agent".into(),
+                    card.source.clone(),
+                    card.group.clone(),
+                );
+                extra.reference = card.reference.clone();
+                extra.timestamp = spans
+                    .iter()
+                    .find(|candidate| candidate.id() == *child)
+                    .and_then(|candidate| candidate.start_time_unix_nano.clone());
+                extra.child_id = Some(child.clone());
+                extra.spawn = true;
+                extra
+            })
+            .collect();
+        if let Some(text) = span.string("gen_ai.tool.call.result") {
+            let result_id = format!("{id}:result");
+            let mut result = empty_card(
+                result_id.clone(),
+                "tool_result",
+                "Tool result".into(),
+                card.source.clone(),
+                card.group.clone(),
+            );
+            result.reference = card.reference.clone();
+            result.timestamp = span.end_time_unix_nano.clone();
+            result.model = card.model.clone();
+            let (text, redacted) = baseline::redact(&text);
+            result.preview = Some(excerpt(&text));
+            if !redacted {
+                result.measurement = Some(measure_text(
+                    &text,
+                    encoding.as_deref().or_else(|| {
+                        result
+                            .model
+                            .as_deref()
+                            .and_then(baseline::encoding_for_model)
+                    }),
+                ));
+            }
+            if text.len() <= detail_budget {
+                detail_budget -= text.len();
+                result.detail = Some(text);
+            }
+            card.related.push(result_id);
+            result.related.push(id);
+            selected.push(card);
+            selected.extend(extra_branches);
+            selected.push(result);
+        } else {
+            selected.push(card);
+            selected.extend(extra_branches);
+        }
+    }
+    if cards.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no supported Copilot agent spans found",
+        ));
+    }
+    fn chronological(cards: &mut [Card]) {
+        // Known span times determine order. Unknown result times remain
+        // explicitly unknown and are placed after timestamped observations.
+        cards.sort_by_key(|card| {
+            card.timestamp
+                .as_deref()
+                .and_then(|time| time.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+    }
+    chronological(&mut cards);
+    for branch in inline_children.values_mut() {
+        chronological(branch);
+    }
+    session.coverage = "partial";
+    Ok(Document {
+        session,
+        cards,
+        diagnostics: vec![
+            "OTLP trace spans: user turn boundaries and request content may be unavailable".into(),
+        ],
+        baseline: Evidence::default(),
+        observed: Evidence::default(),
+        encoding,
+        inline_children,
+    })
+}

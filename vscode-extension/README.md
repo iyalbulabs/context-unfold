@@ -1,17 +1,9 @@
-# Context Unfold for VS Code
+# Context Unfold 0.3
 
-Inspect your local agent context evidence in a VS Code editor tab.
+Inspect your agent's context in the native VS Code session sidebar and a reusable chronological editor tab.
 
-## Commands
+Select **Context Unfold** in the Activity Bar. Use **Add Session File** to inspect authorized Codex JSONL or Copilot OTLP exports, or use **Open Synthetic Demo** from the Command Palette to explore the bundled examples. Use **Open Workspace Baseline** for current configuration evidence.
 
-Open the Command Palette and choose:
+The extension reads local records through a bundled Rust subprocess. It does not start coding agents or require an inference API, account or cloud service. Full request context and some provider-specific fields may be unavailable; unknown values are labeled explicitly.
 
-- **Context Unfold: Open Demo** — a bundled synthetic workspace and session.
-- **Context Unfold: Open Workspace** — inspect configured instructions and skills in the current workspace.
-- **Context Unfold: Open Session** — choose existing authorized Codex JSONL session files.
-
-Optionally set `contextUnfold.codexHome` to an explicitly authorized local Codex configuration directory.
-
-The extension packages the Rust debugger and bundled interface. The backend listens only on loopback while its editor tab is open. No agent runs, model requests, or remote services are used. Request inclusion remains unknown where the trace cannot establish it.
-
-See the [project repository](https://github.com/iyalbulabs/context-unfold) for the specification and coverage details.
+See the [project repository](https://github.com/iyalbulabs/context-unfold) for the v0.3 specification, supported record types, and development workflow.

@@ -127,8 +127,8 @@ fn usage_is_reported_per_event_and_cache_is_a_subset() {
         evidence.turns[0].usage_ids,
         vec![evidence.usage[0].id.clone()]
     );
-    assert_eq!(evidence.items.len(), 4);
-    assert_eq!(evidence.relationships.len(), 2);
+    assert_eq!(evidence.items.len(), 6);
+    assert_eq!(evidence.relationships.len(), 3);
     assert!(
         evidence
             .items

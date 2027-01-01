@@ -1,6 +1,6 @@
 # Contributing to Context Unfold
 
-Welcome! Iyalbu Labs builds free, open-source engineering tools. This project is currently at specification stage; early feedback and evidence are particularly valuable.
+Welcome! Iyalbu Labs builds free, open-source engineering tools. The v0.3 VS Code inspector is under development; early feedback and evidence are particularly valuable.
 
 ## Where to start
 - Discuss a reproducible problem or design change in a GitHub issue before major implementation work.

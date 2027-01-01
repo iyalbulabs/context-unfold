@@ -1,0 +1,6 @@
+{"type":"session_meta","payload":{"id":"synthetic-child","parent_thread_id":"synthetic-demo","agent_nickname":"Fixture explorer"}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"child-tool","name":"read_file","arguments":"guide.md"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"child-tool","output":"hello world"}}
+{"type":"event_msg","payload":{"type":"task_complete"}}
