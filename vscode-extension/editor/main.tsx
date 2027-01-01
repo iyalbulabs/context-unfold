@@ -22,7 +22,7 @@ type RequestSpike = { request_index: number; group: string; id: string; line: nu
 type SourceRef = { path: string; line: number | null };
 type ChildSpend = { id: string; title: string; turns: number; spend: Spend; source: SourceRef | null; children: ChildSpend[]; available: boolean; origin: string };
 type InvocationReference = { id: string; source: SourceRef; reference: string | null; state: string; status: string | null; group: string };
-type InvocationChip = { kind: string; label: string; invocations: number; reads: number; references: InvocationReference[] };
+type InvocationChip = { kind: string; label: string; invocations: number; reads: number; attachments: number; references: InvocationReference[] };
 type Page = { cards: Card[]; invocation_chips: InvocationChip[]; prompt_breakdowns: Card[]; stats: Stats; scopes: { id: string; title: string }[]; total: number; known_text_tokens: number | null; estimated_text_tokens: number | null; unknown_text_items: number; spend: Spend; requests: RequestSummary[]; turn_summaries: TurnSummary[]; capabilities: Capabilities; composition: Composition[]; top_items: HeavyItem[]; top_spikes: RequestSpike[]; child_spend: ChildSpend[]; next: number | null };
 type Capture = { session: Session; page: Page; diagnostics?: string[]; branch?: string; encoding?: string | null };
 
@@ -72,7 +72,7 @@ const compactNum = (value: number | null | undefined) => {
 };
 const formatBytes = (bytes: number) => bytes >= 1024 * 1024 ? (bytes / (1024 * 1024)).toFixed(1) + ' MB' : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : bytes + ' B';
 const originLabel = (origin: string) => ({ user: 'User session', guardian_review: 'Guardian review', subagent: 'Subagent session', top_level: 'Top-level session', chat: 'Saved chat', imported: 'Imported', unknown: 'Origin unknown', configuration: 'Workspace config' } as Record<string, string>)[origin] || 'Origin unknown';
-const kindName = (kind: string) => ({ instruction: 'Instruction', skill: 'Skill', tool_definition: 'Tool schema', tool_call: 'Tool call', tool_result: 'Tool result', message: 'Message', user_prompt: 'User prompt', assistant_message: 'Assistant', assistant_answer: 'Answer', command: 'Command', mcp_call: 'MCP call', agent: 'Subagent', hook: 'Hook', context_category: 'Prompt category', request: 'Request', usage: 'Usage', compaction: 'Compaction', configuration: 'Config', memory: 'Memory', file: 'File', turn: 'Turn' } as Record<string, string>)[kind] || kind;
+const kindName = (kind: string) => ({ instruction: 'Instruction', skill: 'Skill', tool_definition: 'Tool schema', tool_call: 'Tool call', extension_call: 'Extension action', tool_result: 'Tool result', message: 'Message', user_prompt: 'User prompt', assistant_message: 'Assistant', assistant_answer: 'Answer', command: 'Command', mcp_call: 'MCP call', agent: 'Subagent', hook: 'Hook', context_category: 'Prompt category', request: 'Request', usage: 'Usage', compaction: 'Compaction', configuration: 'Config', memory: 'Memory', file: 'File', artifact: 'Artifact', turn: 'Turn' } as Record<string, string>)[kind] || kind;
 
 function formatTime(value: string | null) {
   if (!value) return 'Time unavailable';
@@ -834,17 +834,35 @@ function SavedPromptBreakdown({ page, onReference }: {page: Page; onReference:(c
 
 function InvocationChips({ page, onReference }: {page: Page; onReference: (ref: InvocationReference) => void}) {
   const [selection, setSelection] = useState<InvocationChip | null>(null);
-  const groups = [['skill','Skills'],['instruction','Instructions'],['hook','Hooks'],['agent','Agents'],['mcp_call','MCP calls']];
+  const groups = [['skill','Skills'],['instruction','Instructions'],['hook','Hooks'],['agent','Agents'],['mcp_call','MCP calls / references'],['mcp_namespace','MCP namespaces'],['tool_call','Tool calls'],['artifact','Associated artifacts']];
   return <section class="invocations-panel">
     <h2>Session capabilities</h2>
     {groups.map(([kind, title]) => {
-      const chips = page.invocation_chips.filter(c=>c.kind===kind).sort((a,b)=>(b.invocations+b.reads)-(a.invocations+a.reads)||a.label.localeCompare(b.label));
-      const active = chips.filter(c=>c.invocations||c.reads);
-      const other = chips.filter(c=>!c.invocations&&!c.reads);
-      const display = (chip: InvocationChip) => <button key={chip.label} class={'invocation-chip '+(selection===chip?'selected':'')} onClick={()=>setSelection(selection===chip?null:chip)} title={chip.references.map(r=>`${r.state} · ${r.source.path}:${r.source.line??'?'}`).slice(0,5).join('\n')}><span>{chip.label}</span><b title="Recorded invocations">{chip.invocations}×</b>{chip.reads>0&&<small>{chip.reads} {kind==='instruction'?'observed':'read'}</small>}<small>{chip.references.length} ref{chip.references.length===1?'':'s'}</small></button>;
-      return <div class="invocation-group" key={kind}><h3>{title} <small>{active.length} observed · {other.length} other</small></h3><div class="invocation-chips">{active.map(display)}</div>{other.length>0&&<details open={!active.length&&other.length<=4}><summary>{other.length} catalog / referenced / configured</summary><div class="invocation-chips">{other.map(display)}</div></details>}{!chips.length&&<span class="muted">No recorded evidence</span>}</div>;
+      const chips = page.invocation_chips.filter(c=>c.kind===kind).sort((a,b)=>(b.invocations+b.reads+b.attachments)-(a.invocations+a.reads+a.attachments)||a.label.localeCompare(b.label));
+      if(kind==='artifact'&&!chips.length)return null;
+      const active = chips.filter(c=>c.invocations||c.reads||c.attachments);
+      const inactive = chips.filter(c=>!c.invocations&&!c.reads&&!c.attachments);
+      const recorded = inactive.filter(c=>c.references.some(r=>r.state==='discovered'||r.state==='referenced'||r.state==='observed'||r.state==='included'));
+      const configured = inactive.filter(c=>!recorded.includes(c));
+      const catalogCount = chips.filter(c=>c.references.some(r=>r.state==='discovered')).length;
+      const configuredCount = chips.filter(c=>c.references.some(r=>r.state==='available'||r.state==='configured')).length;
+      const invocationCount = chips.reduce((sum,c)=>sum+c.invocations,0);
+      const attachmentCount = chips.reduce((sum,c)=>sum+c.attachments,0);
+      const readCount = chips.reduce((sum,c)=>sum+c.reads,0);
+      const display = (chip: InvocationChip) => {
+        const catalog=chip.references.some(r=>r.state==='discovered');
+        const current=chip.references.some(r=>r.state==='configured'||r.state==='available');
+        return <button key={chip.label} class={'invocation-chip '+(selection===chip?'selected':'')} onClick={()=>setSelection(selection===chip?null:chip)} title={chip.references.map(r=>`${r.state} · ${r.source.path}:${r.source.line??'?'}`).slice(0,5).join('\n')}><span>{chip.label}</span>{chip.invocations>0&&<b title="Recorded invocations">{chip.invocations}×</b>}{chip.reads>0&&<small>{chip.reads} {kind==='instruction'?'observed':'read'}</small>}{chip.attachments>0&&<small>{chip.attachments} attached</small>}{catalog&&<small class="catalog-tag">Catalog</small>}{current&&<small>Current</small>}<small>{chip.references.length} ref{chip.references.length===1?'':'s'}</small></button>;
+      };
+      return <div class="invocation-group" key={kind}>
+        <h3>{title} <small>{kind==='artifact'?`${chips.length} referenced artifacts`:`${invocationCount} invoked`}{readCount?` · ${readCount} ${kind==='instruction'?'observed updates':'reads'}`:''}{attachmentCount?` · ${attachmentCount} attached`:''}{catalogCount?` · ${catalogCount} catalog`:''}{configuredCount?` · ${configuredCount} current`:''}</small></h3>
+        <div class="invocation-chips">{active.map(display)}{recorded.slice(0,8).map(display)}</div>
+        {recorded.length>8&&<details><summary>Show {recorded.length-8} more recorded entries</summary><div class="invocation-chips">{recorded.slice(8).map(display)}</div></details>}
+        {configured.length>0&&<details><summary>{configured.length} current configuration entries</summary><div class="invocation-chips">{configured.map(display)}</div></details>}
+        {!chips.length&&<span class="muted">No recorded evidence</span>}
+      </div>;
     })}
-    {!!selection&&<div class="invocation-reference-list"><div class="reference-heading"><strong>{selection.label} · {selection.invocations} invocations · {selection.reads} observed reads/updates</strong><button onClick={()=>setSelection(null)}>Close</button></div>{selection.references.map(ref=><button key={ref.id} class="reference-row" onClick={()=>onReference(ref)}><span>{ref.status||ref.state} · {ref.group}</span><small title={ref.source.path}>{ref.source.path.split(/[\\/]/).pop()}:{ref.source.line??'–'} {ref.reference&&` · ${ref.reference}`}</small></button>)}</div>}
+    {!!selection&&<div class="invocation-reference-list"><div class="reference-heading"><strong>{selection.label} · {selection.invocations} invocations · {selection.reads} observed reads/updates · {selection.attachments} attachments</strong><button onClick={()=>setSelection(null)}>Close</button></div>{selection.references.map(ref=><button key={ref.id} class="reference-row" onClick={()=>onReference(ref)}><span>{ref.status||ref.state} · {ref.group}</span><small title={ref.source.path}>{ref.source.path.split(/[\\/]/).pop()}:{ref.source.line??'–'} {ref.reference&&` · ${ref.reference}`}</small></button>)}</div>}
   </section>;
 }
 

@@ -465,3 +465,4 @@ h1 { font-size: 20px; margin: 0; font-weight: 650; overflow-wrap: anywhere; }
 .prompt-share-bar button { flex-basis: 0; min-width: 0; border-radius: 0; padding: 0; overflow: hidden; color: white; border: 1px solid var(--vscode-editor-background); }
 .prompt-share-labels { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
 .prompt-share-labels button { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+.invocation-chip .catalog-tag { color: var(--vscode-textLink-foreground, var(--accent)); }

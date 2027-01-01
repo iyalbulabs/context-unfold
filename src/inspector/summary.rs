@@ -580,11 +580,10 @@ pub fn composition(cards: &[&Card]) -> Vec<Composition> {
         }
         let (name, filter) = match card.kind.as_str() {
             "tool_result" => ("Tool & command results", "tool_results"),
-            "tool_call" => ("Tool calls / arguments", "tool_calls"),
-            "skill" if card.state == "discovered" => (
-                "Skill catalog descriptors (<skills_instructions>)",
-                "discovered_skills",
-            ),
+            "tool_call" | "extension_call" => ("Tool calls / arguments", "tool_calls"),
+            "skill" if card.state == "discovered" => {
+                ("Skill catalog descriptors", "discovered_skills")
+            }
             "skill" if card.state == "observed" => {
                 ("Observed skill reads / invocations", "observed_skills")
             }

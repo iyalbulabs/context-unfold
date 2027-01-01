@@ -751,3 +751,159 @@ fn legacy_codex_usage_with_distinct_cumulative_totals_is_reported() {
     assert_eq!(page.spend.input, Some(250));
     assert_eq!(page.spend.requests, 2);
 }
+
+#[test]
+fn codex_world_state_projects_catalogs_without_duplicate_message_descriptors() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.jsonl");
+    let catalog = "### Skill roots\n- `r0` = `/test/skills`\n### Available skills\n- example: synthetic description (file: r0/example/SKILL.md)";
+    let records = [
+        serde_json::json!({"type":"session_meta","payload":{"id":"world"}}),
+        serde_json::json!({"type":"world_state","payload":{"full":true,"state":{"host_skills":{"includeInstructions":true,"body":catalog},"tools":{"mcp__example":"SYNTHETIC-PROTECTED-SCHEMA"},"top_level_tools":{"tools":{"functions.exec":"SYNTHETIC-PROTECTED-SCHEMA"}}}}}),
+        serde_json::json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":format!("<skills_instructions>{catalog}</skills_instructions>\nSYNTHETIC-PROTECTED-SYSTEM")}]}}),
+        serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+        serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c","input":"await tools.mcp__example__search({})"}}),
+        serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"McpToolCall","id":"m","server":"example","tool":"search","status":"completed"}}}),
+    ];
+    fs::write(
+        &path,
+        records
+            .iter()
+            .map(|r| r.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let doc = inspector::open(
+        session_metadata(&path, Provider::Codex, true).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let page = doc.page(None, "all", "", 0);
+    let skill = page
+        .invocation_chips
+        .iter()
+        .find(|chip| chip.kind == "skill" && chip.label == "example")
+        .unwrap();
+    assert_eq!(skill.references.len(), 1);
+    assert_eq!(skill.references[0].source.line, Some(2));
+    assert_eq!(page.capabilities.discovered_skills, 1);
+    assert!(page.capabilities.discovered_tools >= 2);
+    let mcp = page
+        .invocation_chips
+        .iter()
+        .find(|chip| chip.kind == "mcp_call" && chip.label == "mcp__example__search")
+        .unwrap();
+    assert_eq!(mcp.invocations, 1);
+    assert_eq!(mcp.references.len(), 2);
+    assert!(
+        !serde_json::to_string(&page)
+            .unwrap()
+            .contains("SYNTHETIC-PROTECTED")
+    );
+}
+
+#[test]
+fn vscode_saved_variables_recover_instruction_attachments_and_skill_descriptors() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.jsonl");
+    let records = [
+        serde_json::json!({"kind":0,"v":{"sessionId":"chat","requests":[]}}),
+        serde_json::json!({"kind":2,"k":["requests"],"v":[{"requestId":"r","message":{"text":"hello"},"response":[],"variableData":{"variables":[{"kind":"promptFile","name":"CLAUDE.md","value":{"scheme":"file","path":"/project/CLAUDE.md"}},{"kind":"promptText","name":"prompt:instructionsList","value":"SYNTHETIC-PROTECTED-PROMPT <skills><skill><name>example</name><description>Example descriptor</description><file>/project/skills/example/SKILL.md</file></skill></skills>"}]}}]}),
+        serde_json::json!({"kind":1,"k":["requests",0,"contentReferences"],"v":[{"kind":"reference","reference":{"scheme":"file","path":"/project/CLAUDE.md"}}]}),
+    ];
+    fs::write(
+        &path,
+        records
+            .iter()
+            .map(|r| r.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let doc = inspector::open(
+        session_metadata(&path, Provider::VscodeChat, true).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let page = doc.page(None, "all", "", 0);
+    let instruction = page
+        .invocation_chips
+        .iter()
+        .find(|chip| chip.kind == "instruction" && chip.label == "CLAUDE.md")
+        .unwrap();
+    assert_eq!(instruction.attachments, 1);
+    assert_eq!(instruction.references.len(), 2);
+    assert_eq!(instruction.references[0].source.line, Some(2));
+    let skill = page
+        .invocation_chips
+        .iter()
+        .find(|chip| chip.kind == "skill" && chip.label == "example")
+        .unwrap();
+    assert_eq!(skill.invocations, 0);
+    assert_eq!(skill.references[0].state, "discovered");
+    assert!(
+        !serde_json::to_string(&page)
+            .unwrap()
+            .contains("SYNTHETIC-PROTECTED-PROMPT")
+    );
+}
+
+#[test]
+fn antigravity_associated_artifact_metadata_has_no_invented_usage() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("antigravity");
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    fs::create_dir_all(root.join("brain/session/subfolder")).unwrap();
+    fs::create_dir_all(root.join("brain/unrelated")).unwrap();
+    let path = root.join("conversations/session.pb");
+    fs::write(&path, [0xa3, 0xb6, 0xff, 0x00]).unwrap();
+    fs::write(root.join("brain/session/plan.metadata.json"),r#"{"artifactType":"plan","summary":"Synthetic plan summary","updatedAt":"2027-01-01T00:00:00Z"}"#).unwrap();
+    fs::write(
+        root.join("brain/session/subfolder/plan.md"),
+        "Synthetic artifact body",
+    )
+    .unwrap();
+    fs::write(root.join("brain/unrelated/unrelated.md"), "Unrelated").unwrap();
+    let doc = inspector::open(
+        session_metadata(&path, Provider::Antigravity, true).unwrap(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let page = doc.page(None, "all", "", 0);
+    assert_eq!(
+        page.cards
+            .iter()
+            .filter(|card| card.kind == "artifact")
+            .count(),
+        2
+    );
+    assert_eq!(page.spend.requests, 0);
+    assert_eq!(page.spend.input, None);
+    assert!(
+        !serde_json::to_string(&page)
+            .unwrap()
+            .contains("Synthetic artifact body")
+    );
+    assert!(
+        page.cards
+            .iter()
+            .any(|card| card.preview.as_deref() == Some("Synthetic plan summary"))
+    );
+}

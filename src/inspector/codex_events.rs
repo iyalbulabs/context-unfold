@@ -140,6 +140,189 @@ impl Projector {
             card.detail = Some(visible);
         }
     }
+    fn observe_skill_catalog(
+        &mut self,
+        block: &str,
+        line: usize,
+        timestamp: Option<String>,
+        encoding: Option<&str>,
+        provenance: &str,
+    ) {
+        let mut roots = HashMap::<String, String>::new();
+        for entry in block.lines() {
+            let trimmed = entry.trim();
+            if let Some(rest) = trimmed.strip_prefix("- `") {
+                if let Some((key, value)) = rest.split_once("` = `") {
+                    if let Some(root) = value.strip_suffix('`') {
+                        roots.insert(key.to_owned(), root.to_owned());
+                    }
+                }
+            }
+        }
+        for (idx, entry) in block.lines().enumerate() {
+            let trimmed = entry.trim();
+            let Some(rest) = trimmed.strip_prefix("- ") else {
+                continue;
+            };
+            let Some((left, file_part)) = rest.rsplit_once("(file:") else {
+                continue;
+            };
+            let Some(raw_path) = file_part.trim().strip_suffix(')') else {
+                continue;
+            };
+            let raw_path = raw_path.trim();
+            if !raw_path.ends_with("SKILL.md") {
+                continue;
+            }
+            let name = left
+                .split(": ")
+                .next()
+                .unwrap_or(left)
+                .trim()
+                .trim_end_matches(':')
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            let resolved = if let Some((alias, suffix)) = raw_path.split_once('/') {
+                if let Some(root) = roots.get(alias) {
+                    format!("{root}/{suffix}")
+                } else {
+                    raw_path.to_owned()
+                }
+            } else {
+                raw_path.to_owned()
+            };
+            if !self.seen.insert(format!(
+                "catalog_skill:{name}:{resolved}:{}",
+                crate::hash(trimmed)
+            )) {
+                continue;
+            }
+            let scope = Path::new(&resolved)
+                .parent()
+                .and_then(Path::parent)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.clone());
+            let mut card = empty_card(
+                format!("event:{line}:skill:{idx}"),
+                "skill",
+                name.to_owned(),
+                Source {
+                    path: self.path.clone(),
+                    line: Some(line),
+                },
+                "Session startup · skill & tool catalog".into(),
+            );
+            card.state = "discovered".into();
+            card.scope = scope;
+            card.reference = Some(resolved.clone());
+            card.timestamp = timestamp.clone();
+            card.status = Some(provenance.into());
+            // Measure the actual catalog entry in the authorized trace.
+            // A path inside a log does not authorize reading that file.
+            // Surrounding provider instructions are not rendered.
+            let (safe, redacted) = baseline::redact(trimmed);
+            card.preview = Some(excerpt(&safe));
+            if !redacted {
+                card.measurement = Some(measure_text(trimmed, encoding));
+            }
+            if safe.len() <= self.budget {
+                self.budget -= safe.len();
+                card.detail = Some(safe);
+            }
+            if !self
+                .catalog_skills
+                .iter()
+                .any(|(known_name, known_path)| known_name == name && known_path == &resolved)
+            {
+                self.catalog_skills.push((name.to_owned(), resolved));
+            }
+            self.catalog_cards.push(card);
+        }
+    }
+
+    fn observe_world_state(
+        &mut self,
+        payload: &RawValue,
+        line: usize,
+        timestamp: Option<String>,
+        encoding: Option<&str>,
+    ) {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            state: SnapshotState,
+        }
+        #[derive(Default, Deserialize)]
+        struct SnapshotState {
+            host_skills: Option<HostSkills>,
+            #[serde(default)]
+            tools: Option<HashMap<String, Option<serde::de::IgnoredAny>>>,
+            #[serde(default)]
+            top_level_tools: Option<TopLevelTools>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HostSkills {
+            body: Option<String>,
+            include_instructions: Option<bool>,
+        }
+        #[derive(Default, Deserialize)]
+        struct TopLevelTools {
+            #[serde(default)]
+            tools: Option<HashMap<String, Option<serde::de::IgnoredAny>>>,
+            #[serde(default)]
+            exec: Option<HashMap<String, Option<serde::de::IgnoredAny>>>,
+        }
+        let Ok(snapshot) = serde_json::from_str::<Snapshot>(payload.get()) else {
+            return;
+        };
+        if let Some(skills) = snapshot.state.host_skills {
+            if let Some(body) = skills
+                .body
+                .filter(|_| skills.include_instructions != Some(false))
+            {
+                self.observe_skill_catalog(
+                    &body,
+                    line,
+                    timestamp.clone(),
+                    encoding,
+                    "Recorded world_state.host_skills catalog",
+                );
+            }
+        }
+        let top = snapshot.state.top_level_tools.unwrap_or_default();
+        let names_in = |map: Option<HashMap<String, Option<serde::de::IgnoredAny>>>| {
+            map.unwrap_or_default()
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|_| key))
+        };
+        let mut names: Vec<_> = names_in(snapshot.state.tools)
+            .chain(names_in(top.tools))
+            .chain(
+                names_in(top.exec).filter_map(|key| key.strip_prefix("Tool: ").map(str::to_owned)),
+            )
+            .collect();
+        names.sort();
+        names.dedup();
+        for (index, name) in names.into_iter().enumerate() {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                || !self.seen.insert(format!("catalog_tool:{name}"))
+            {
+                continue;
+            }
+            let mut card = self.card(line, "tool_definition", name, timestamp.clone());
+            card.id = format!("event:{line}:world-tool:{index}");
+            card.state = "discovered".into();
+            card.group = "Session startup · skill & tool catalog".into();
+            card.reference = Some("Recorded world_state tool definition / namespace".into());
+            self.catalog_cards.push(card);
+        }
+    }
+
     fn observe_developer_catalogs(
         &mut self,
         payload: &RawValue,
@@ -158,88 +341,13 @@ impl Projector {
                 continue;
             };
             if let Some(block) = between(text, "<skills_instructions>", "</skills_instructions>") {
-                let mut roots = HashMap::<String, String>::new();
-                for entry in block.lines() {
-                    let trimmed = entry.trim();
-                    if let Some(rest) = trimmed.strip_prefix("- `") {
-                        if let Some((key, value)) = rest.split_once("` = `") {
-                            if let Some(root) = value.strip_suffix('`') {
-                                roots.insert(key.to_owned(), root.to_owned());
-                            }
-                        }
-                    }
-                }
-                for (idx, entry) in block.lines().enumerate() {
-                    let trimmed = entry.trim();
-                    let Some(rest) = trimmed.strip_prefix("- ") else {
-                        continue;
-                    };
-                    let Some((left, file_part)) = rest.rsplit_once("(file:") else {
-                        continue;
-                    };
-                    let Some(raw_path) = file_part.trim().strip_suffix(')') else {
-                        continue;
-                    };
-                    let raw_path = raw_path.trim();
-                    if !raw_path.ends_with("SKILL.md") {
-                        continue;
-                    }
-                    let name = left
-                        .split(": ")
-                        .next()
-                        .unwrap_or(left)
-                        .trim()
-                        .trim_end_matches(':')
-                        .trim();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let resolved = if let Some((alias, suffix)) = raw_path.split_once('/') {
-                        if let Some(root) = roots.get(alias) {
-                            format!("{root}/{suffix}")
-                        } else {
-                            raw_path.to_owned()
-                        }
-                    } else {
-                        raw_path.to_owned()
-                    };
-                    if !self.seen.insert(format!("catalog_skill:{name}:{resolved}")) {
-                        continue;
-                    }
-                    let scope = Path::new(&resolved)
-                        .parent()
-                        .and_then(Path::parent)
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| self.path.clone());
-                    let mut card = empty_card(
-                        format!("event:{line}:skill:{idx}"),
-                        "skill",
-                        name.to_owned(),
-                        Source {
-                            path: self.path.clone(),
-                            line: Some(line),
-                        },
-                        "Session startup · skill & tool catalog".into(),
-                    );
-                    card.state = "discovered".into();
-                    card.scope = scope;
-                    card.reference = Some(resolved.clone());
-                    card.timestamp = timestamp.clone();
-                    // Measure the actual catalog entry in the authorized trace.
-                    // A path inside a log does not authorize reading that file.
-                    // Surrounding provider instructions are not rendered.
-                    let (safe, redacted) = baseline::redact(trimmed);
-                    card.preview = Some(excerpt(&safe));
-                    if !redacted {
-                        card.measurement = Some(measure_text(trimmed, encoding));
-                    }
-                    if safe.len() <= self.budget {
-                        self.budget -= safe.len();
-                        card.detail = Some(safe);
-                    }
-                    self.catalog_skills.push((name.to_owned(), resolved));
-                    self.catalog_cards.push(card);
-                }
+                self.observe_skill_catalog(
+                    block,
+                    line,
+                    timestamp.clone(),
+                    encoding,
+                    "Developer message skill catalog",
+                );
             }
             if let Some(block) = between(text, "<tools>", "</tools>") {
                 for (idx, entry) in block.lines().enumerate() {
@@ -351,6 +459,12 @@ impl Projector {
         let Ok(record) = serde_json::from_slice::<Envelope>(bytes) else {
             return;
         };
+        if record.kind == "world_state" {
+            if let Some(payload) = record.payload.as_deref() {
+                self.observe_world_state(payload, line, record.timestamp, encoding);
+            }
+            return;
+        }
         if record.kind == "response_item" {
             if let Some(payload) = record.payload.as_deref() {
                 self.observe_developer_catalogs(payload, line, record.timestamp, encoding);
@@ -398,6 +512,11 @@ impl Projector {
                 if !self.seen.insert(format!("mcp:{key}")) {
                     return;
                 }
+                let identity = invocation
+                    .server
+                    .as_deref()
+                    .zip(invocation.tool.as_deref())
+                    .map(|(server, tool)| mcp_identity(server, tool));
                 let mut card = self.card(
                     line,
                     "mcp_call",
@@ -408,6 +527,7 @@ impl Projector {
                     ),
                     record.timestamp,
                 );
+                card.tool_identity = identity;
                 card.status = Some("Result recorded".into());
                 card.reference = Some(key);
                 self.extra.push(card);
@@ -551,6 +671,11 @@ impl Projector {
                 if !self.seen.insert(format!("mcp:{key}")) {
                     return;
                 }
+                let identity = call
+                    .server
+                    .as_deref()
+                    .zip(call.tool.as_deref())
+                    .map(|(server, tool)| mcp_identity(server, tool));
                 let server = call
                     .app_name
                     .or(call.server)
@@ -565,6 +690,7 @@ impl Projector {
                     format!("{server} · {tool}"),
                     record.timestamp,
                 );
+                card.tool_identity = identity;
                 card.status = call.status;
                 card.reference = Some(key);
                 self.extra.push(card);
@@ -600,6 +726,26 @@ impl Projector {
                 card.status = Some(agent.kind);
                 self.extra.push(card);
             }
+            "Extension" => {
+                #[derive(Deserialize)]
+                struct ExtensionEvent {
+                    id: Option<String>,
+                    kind: Option<String>,
+                }
+                if let Ok(event) = serde_json::from_str::<ExtensionEvent>(item.get()) {
+                    let Some(kind) = event.kind else {
+                        return;
+                    };
+                    let key = event.id.unwrap_or_else(|| format!("line:{line}"));
+                    if !self.seen.insert(format!("extension:{key}")) {
+                        return;
+                    }
+                    let mut card = self.card(line, "extension_call", kind, record.timestamp);
+                    card.reference = Some(key);
+                    card.status = Some("Completed".into());
+                    self.extra.push(card);
+                }
+            }
             "ContextCompaction" => {
                 self.extra.push(self.card(
                     line,
@@ -611,6 +757,10 @@ impl Projector {
             _ => {} // provider reasoning and hidden records excluded
         }
     }
+}
+
+fn mcp_identity(server: &str, tool: &str) -> String {
+    format!("mcp__{server}__{}", tool.replace('.', "_"))
 }
 
 fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {

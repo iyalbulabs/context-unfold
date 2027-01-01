@@ -232,10 +232,12 @@ fn raw_text(raw: &RawValue) -> String {
     serde_json::from_str::<String>(raw.get()).unwrap_or_else(|_| raw.get().to_owned())
 }
 
+mod antigravity;
 mod claude;
 mod copilot_cli;
 mod gemini;
 mod vscode_chat;
+pub use antigravity::antigravity;
 pub use claude::claude;
 pub use copilot_cli::copilot_cli;
 pub use gemini::gemini;

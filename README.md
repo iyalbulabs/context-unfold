@@ -17,7 +17,7 @@ npm ci
 npm run build
 npm run package
 cd ..
-code --install-extension target/context-unfold-linux-x64-v0.7.0.vsix --force
+code --install-extension target/context-unfold-linux-x64-v0.7.1.vsix --force
 ```
 
 The Linux x64 filename is an example; the packaging command prints the platform-specific VSIX location.

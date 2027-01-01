@@ -28,7 +28,69 @@ struct ChatRequest {
     is_system_initiated: bool,
     #[serde(default)]
     prompt_token_details: Vec<ChatTokenDetail>,
+    #[serde(default)]
+    variable_data: ChatVariables,
+    #[serde(default)]
+    content_references: Vec<ChatContentReference>,
 }
+#[derive(Default, Deserialize)]
+struct ChatVariables {
+    #[serde(default)]
+    variables: Vec<ChatVariable>,
+}
+#[derive(Deserialize)]
+struct ChatVariable {
+    kind: Option<String>,
+    name: Option<String>,
+    value: Option<Box<RawValue>>,
+}
+#[derive(Deserialize)]
+struct ChatContentReference {
+    reference: Option<Box<RawValue>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatUri {
+    path: Option<String>,
+    fs_path: Option<String>,
+    scheme: Option<String>,
+}
+impl ChatUri {
+    fn file_path(self) -> Option<String> {
+        if self
+            .scheme
+            .as_deref()
+            .is_some_and(|scheme| scheme != "file")
+        {
+            return None;
+        }
+        self.fs_path.or(self.path)
+    }
+}
+fn elements<'a>(text: &'a str, tag: &str) -> impl Iterator<Item = &'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    text.split(&open)
+        .skip(1)
+        .filter_map(|part| part.split_once(&close).map(|(body, _)| body.trim()))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+fn context_file_kind(path: &str) -> Option<&'static str> {
+    let name = path.rsplit(['/', '\\']).next()?;
+    if name == "SKILL.md" {
+        Some("skill")
+    } else if matches!(
+        name,
+        "AGENTS.md" | "AGENTS.override.md" | "CLAUDE.md" | "GEMINI.md" | "copilot-instructions.md"
+    ) || name.ends_with(".instructions.md")
+    {
+        Some("instruction")
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatTokenDetail {
@@ -70,6 +132,8 @@ struct HistoryRequest {
     prompt_usage_line: usize,
     output_usage_line: usize,
     details_line: usize,
+    variables_line: usize,
+    references_line: usize,
 }
 impl HistoryRequest {
     fn new(request: ChatRequest, line: usize) -> Self {
@@ -82,6 +146,8 @@ impl HistoryRequest {
             prompt_usage_line: line,
             output_usage_line: line,
             details_line: line,
+            variables_line: line,
+            references_line: line,
         }
     }
 }
@@ -161,6 +227,32 @@ pub fn vscode_chat(session: Session, encoding: Option<String>) -> io::Result<Doc
                     }
                 }
             }
+            Some("variableData") if patch.k.len() == 3 => {
+                if let Some(value) = decode::<ChatVariables>(&patch.v) {
+                    request.request.variable_data = value;
+                    request.variables_line = line;
+                }
+            }
+            Some("variableData")
+                if patch.k.get(3).and_then(|key| key.as_str()) == Some("variables") =>
+            {
+                if let Some(value) = decode::<Vec<ChatVariable>>(&patch.v) {
+                    if patch.kind == 1 {
+                        request.request.variable_data.variables.clear();
+                    }
+                    request.request.variable_data.variables.extend(value);
+                    request.variables_line = line;
+                }
+            }
+            Some("contentReferences") => {
+                if let Some(value) = decode::<Vec<ChatContentReference>>(&patch.v) {
+                    if patch.kind == 1 {
+                        request.request.content_references.clear();
+                    }
+                    request.request.content_references.extend(value);
+                    request.references_line = line;
+                }
+            }
             Some("completionTokens") => {
                 request.request.completion_tokens = decode(&patch.v);
                 request.usage_line = line;
@@ -210,6 +302,131 @@ pub fn vscode_chat(session: Session, encoding: Option<String>) -> io::Result<Doc
                 model.clone(),
             );
             builder.text(&mut card, &text);
+            builder.cards.push(card);
+        }
+        // Persisted request variables record automatically attached prompt files
+        // and the generated instruction/skill descriptor lists. Never load the
+        // referenced files from the current disk or expose surrounding prompts.
+        let mut attached = HashSet::new();
+        for (variable_index, variable) in request.variable_data.variables.into_iter().enumerate() {
+            let Some(raw) = variable.value else {
+                continue;
+            };
+            if variable.kind.as_deref() == Some("promptFile") {
+                if let Some(path) = decode::<ChatUri>(&raw).and_then(ChatUri::file_path) {
+                    if !attached.insert(path.clone()) {
+                        continue;
+                    }
+                    let kind = context_file_kind(&path).unwrap_or("instruction");
+                    let label = if kind == "skill" {
+                        Path::new(&path)
+                            .parent()
+                            .and_then(Path::file_name)
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.clone())
+                    } else {
+                        variable
+                            .name
+                            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).into())
+                    };
+                    let mut card = builder.card(
+                        format!("{id}:variable:{variable_index}"),
+                        kind,
+                        label,
+                        Some(history.variables_line),
+                        &group,
+                        time.clone(),
+                        model.clone(),
+                    );
+                    card.state = "observed".into();
+                    card.status = Some("Attached".into());
+                    card.reference = Some(path);
+                    builder.cards.push(card);
+                }
+            } else if variable.kind.as_deref() == Some("promptText")
+                && variable.name.as_deref() == Some("prompt:instructionsList")
+            {
+                let Some(text) = decode::<String>(&raw) else {
+                    continue;
+                };
+                for (descriptor_index, descriptor) in elements(&text, "skill").enumerate() {
+                    let (Some(name), Some(path)) = (
+                        elements(descriptor, "name").next(),
+                        elements(descriptor, "file").next(),
+                    ) else {
+                        continue;
+                    };
+                    if !path.ends_with("SKILL.md") {
+                        continue;
+                    }
+                    let mut card = builder.card(
+                        format!("{id}:variable:{variable_index}:skill:{descriptor_index}"),
+                        "skill",
+                        name.to_owned(),
+                        Some(history.variables_line),
+                        &group,
+                        time.clone(),
+                        model.clone(),
+                    );
+                    card.state = "discovered".into();
+                    card.status = Some("Saved prompt skill descriptor".into());
+                    card.reference = Some(path.to_owned());
+                    builder.text(&mut card, descriptor);
+                    builder.cards.push(card);
+                }
+                for (descriptor_index, descriptor) in elements(&text, "instruction").enumerate() {
+                    let Some(path) = elements(descriptor, "file").next() else {
+                        continue;
+                    };
+                    let mut card = builder.card(
+                        format!("{id}:variable:{variable_index}:instruction:{descriptor_index}"),
+                        "instruction",
+                        path.rsplit('/').next().unwrap_or(path).into(),
+                        Some(history.variables_line),
+                        &group,
+                        time.clone(),
+                        model.clone(),
+                    );
+                    card.state = "discovered".into();
+                    card.status = Some("Saved prompt instruction descriptor".into());
+                    card.reference = Some(path.to_owned());
+                    builder.cards.push(card);
+                }
+            }
+        }
+        for (index, reference) in request.content_references.into_iter().enumerate() {
+            let Some(path) = reference
+                .reference
+                .as_deref()
+                .and_then(decode::<ChatUri>)
+                .and_then(ChatUri::file_path)
+            else {
+                continue;
+            };
+            let Some(kind) = context_file_kind(&path) else {
+                continue;
+            };
+            let label = if kind == "skill" {
+                Path::new(&path)
+                    .parent()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone())
+            } else {
+                path.rsplit('/').next().unwrap_or(&path).into()
+            };
+            let mut card = builder.card(
+                format!("{id}:reference:{index}"),
+                kind,
+                label,
+                Some(history.references_line),
+                &group,
+                time.clone(),
+                model.clone(),
+            );
+            card.state = "referenced".into();
+            card.reference = Some(path);
+            card.status = Some("Saved content reference".into());
             builder.cards.push(card);
         }
         for (part_index, part) in request.response.into_iter().enumerate() {

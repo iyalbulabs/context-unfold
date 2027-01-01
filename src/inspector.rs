@@ -53,6 +53,7 @@ pub struct Card {
     pub status: Option<String>,
     pub ended: Option<String>,
     pub tool_references: Vec<String>,
+    pub tool_identity: Option<String>,
     pub prompt_share: Option<f64>,
     #[serde(skip)]
     detail: Option<String>,
@@ -118,6 +119,7 @@ pub struct InvocationChip {
     pub label: String,
     pub invocations: usize,
     pub reads: usize,
+    pub attachments: usize,
     pub references: Vec<InvocationReference>,
 }
 
@@ -155,7 +157,15 @@ fn invocation_chips(cards: &[&Card], children: &[summary::ChildSpend]) -> Vec<In
     let mut chips = std::collections::BTreeMap::<(String, String), InvocationChip>::new();
     for card in cards {
         let kind = match card.kind.as_str() {
-            "skill" | "instruction" | "hook" | "mcp_call" => card.kind.as_str(),
+            "skill" | "instruction" | "hook" | "mcp_call" | "artifact" => card.kind.as_str(),
+            "tool_definition"
+                if card.label.starts_with("mcp__")
+                    || card.label.starts_with("MCP server:")
+                    || card.label.starts_with("Plugin MCP:") =>
+            {
+                "mcp_namespace"
+            }
+            "tool_call" | "extension_call" if !card.spawn => "tool_call",
             "agent"
                 if card.spawn
                     || card.status.as_deref() == Some("started")
@@ -172,6 +182,10 @@ fn invocation_chips(cards: &[&Card], children: &[summary::ChildSpend]) -> Vec<In
                 .find(|child| Some(child.id.as_str()) == card.child_id.as_deref())
                 .map(|child| child.title.clone())
                 .unwrap_or_else(|| card.label.clone())
+        } else if kind == "mcp_call" {
+            card.tool_identity
+                .clone()
+                .unwrap_or_else(|| card.label.clone())
         } else {
             card.label.clone()
         };
@@ -182,10 +196,14 @@ fn invocation_chips(cards: &[&Card], children: &[summary::ChildSpend]) -> Vec<In
                 label,
                 invocations: 0,
                 reads: 0,
+                attachments: 0,
                 references: Vec::new(),
             });
         if card.state == "observed" || card.state == "included" {
             match kind {
+                "skill" | "instruction" if card.status.as_deref() == Some("Attached") => {
+                    chip.attachments += 1
+                }
                 "skill" if card.status.as_deref() == Some("Invoked") => chip.invocations += 1,
                 "skill" => chip.reads += 1,
                 "instruction" if matches!(card.status.as_deref(), Some("Read" | "Updated")) => {
@@ -203,6 +221,33 @@ fn invocation_chips(cards: &[&Card], children: &[summary::ChildSpend]) -> Vec<In
             status: card.status.clone(),
             group: card.group.clone(),
         });
+    }
+    // Code references are distinct from observed completed MCP events.
+    for card in cards {
+        for name in card
+            .tool_references
+            .iter()
+            .filter(|name| name.starts_with("mcp__"))
+        {
+            let chip = chips
+                .entry(("mcp_call".into(), name.clone()))
+                .or_insert_with(|| InvocationChip {
+                    kind: "mcp_call".into(),
+                    label: name.clone(),
+                    invocations: 0,
+                    reads: 0,
+                    attachments: 0,
+                    references: Vec::new(),
+                });
+            chip.references.push(InvocationReference {
+                id: card.id.clone(),
+                source: card.source.clone(),
+                reference: Some(name.clone()),
+                state: "referenced".into(),
+                status: Some("Code-mode tool reference".into()),
+                group: card.group.clone(),
+            });
+        }
     }
     chips.into_values().collect()
 }
@@ -275,6 +320,7 @@ fn empty_card(id: String, kind: &str, label: String, source: Source, group: Stri
         status: None,
         ended: None,
         tool_references: Vec::new(),
+        tool_identity: None,
         prompt_share: None,
         detail: None,
         item_index: None,
@@ -451,6 +497,7 @@ pub fn open(
             return harness::gemini(session, encoding)
                 .map(|doc| attach_harness_inventory(doc, workspace, home));
         }
+        Provider::Antigravity => return Ok(harness::antigravity(session, encoding)),
         Provider::Codex => {}
         _ => {
             return Ok(attach_harness_inventory(
@@ -827,7 +874,9 @@ fn stats(cards: &[&Card]) -> Stats {
                     add_metric(metric, card.measurement.as_ref());
                 }
             }
-            "tool_call" => add_metric(&mut result.tool_calls, card.measurement.as_ref()),
+            "tool_call" | "extension_call" => {
+                add_metric(&mut result.tool_calls, card.measurement.as_ref())
+            }
             _ => {}
         }
         if let Some(child) = &card.child_id {
@@ -970,7 +1019,9 @@ impl Document {
                         "instructions" => card.kind == "instruction",
                         "skills" => card.kind == "skill",
                         "tool_definition" => card.kind == "tool_definition",
-                        "tool_calls" => card.kind == "tool_call",
+                        "tool_calls" => {
+                            matches!(card.kind.as_str(), "tool_call" | "extension_call")
+                        }
                         "tool_results" => card.kind == "tool_result",
                         "user_prompts" => {
                             card.kind == "user_prompt"
