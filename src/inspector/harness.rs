@@ -111,6 +111,7 @@ impl Builder {
             observed: Evidence::default(),
             encoding: self.encoding,
             inline_children: HashMap::new(),
+            child_spend: Vec::new(),
         }
     }
 }

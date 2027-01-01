@@ -614,3 +614,45 @@ fn developer_skills_catalog_and_nested_global_skills_are_discovered_and_reads_ob
     assert!(!serialized.contains("PRIVATE-TOOL-DESC"));
     assert!(!serialized.contains("SECRET-SKILL-BODY"));
 }
+
+#[test]
+fn spend_spikes_request_steps_and_offline_estimates_reconcile() {
+    use context_unfold::{
+        catalog::{Provider, session_metadata},
+        inspector,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flame.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"flame\",\"thread_source\":\"user\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t1\",\"model_context_window\":200000}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"inspect disk usage\"}]}}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"df.txt\\\"}\"}}\n",
+            "{\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"r1\",\"turn_id\":\"t1\",\"usage\":{\"input_tokens\":12000,\"cached_input_tokens\":10000,\"output_tokens\":80}}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"filesystem usage output line one two three four five\"}}\n",
+            "{\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"r2\",\"turn_id\":\"t1\",\"usage\":{\"input_tokens\":15400,\"cached_input_tokens\":11900,\"output_tokens\":120}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t1\"}}\n"
+        ),
+    )
+    .unwrap();
+    let session = session_metadata(&path, Provider::Codex, true).unwrap();
+    let doc = inspector::open(session, None, None, None).unwrap();
+    let page = doc.page(None, "all", "", 0);
+    assert_eq!(page.spend.first_input, Some(12000));
+    assert_eq!(page.spend.peak_input, Some(15400));
+    assert!(page.estimated_text_tokens.unwrap_or(0) > 0);
+    assert_eq!(page.turn_summaries[0].steps.len(), 2);
+    assert_eq!(
+        page.turn_summaries[0].steps[1].request.carried_input,
+        Some(12000)
+    );
+    assert_eq!(
+        page.turn_summaries[0].steps[1].request.window_delta,
+        Some(3400)
+    );
+    assert!(!page.top_spikes.is_empty());
+    assert!(!page.top_items.is_empty());
+}

@@ -102,13 +102,67 @@ impl Worker {
                     .cloned()
                     .ok_or("Session was not approved")?;
                 let workspace = workspace.filter(|path| self.workspaces.contains(path));
-                let document = inspector::open(
+                let mut document = inspector::open(
                     session,
                     workspace.as_deref(),
                     codex_home.as_deref(),
-                    encoding,
+                    encoding.clone(),
                 )
                 .map_err(|error| error.to_string())?;
+                // Summarize linked child subagent token spend without merging child cards into parent totals.
+                let mut seen_children = std::collections::HashSet::new();
+                for card in &document.cards {
+                    let Some(child_id) = card.child_id.as_deref() else {
+                        continue;
+                    };
+                    if !seen_children.insert(child_id.to_owned()) {
+                        continue;
+                    }
+                    if let Some(inline_cards) = document.inline_children.get(child_id) {
+                        let refs: Vec<_> = inline_cards.iter().collect();
+                        let spend = inspector::spend_cards(&refs);
+                        let title = inline_cards
+                            .first()
+                            .map(|c| c.label.clone())
+                            .unwrap_or_else(|| child_id.to_owned());
+                        document.child_spend.push(inspector::ChildSpend {
+                            id: child_id.to_owned(),
+                            title,
+                            turns: 0,
+                            spend,
+                        });
+                        continue;
+                    }
+                    let child_session = self
+                        .catalog
+                        .sessions
+                        .iter()
+                        .find(|candidate| {
+                            candidate.id == child_id
+                                && candidate.provider == document.session.provider
+                                && candidate.parent_id.as_deref()
+                                    == Some(document.session.id.as_str())
+                        })
+                        .cloned();
+                    if let Some(child_session) = child_session {
+                        if child_session.path != path {
+                            if let Ok(child_doc) =
+                                inspector::open(child_session, None, None, encoding.clone())
+                            {
+                                let (turns, spend) = {
+                                    let child_page = child_doc.page(None, "all", "", 0);
+                                    (child_page.stats.turns.count, child_page.spend)
+                                };
+                                document.child_spend.push(inspector::ChildSpend {
+                                    id: child_doc.session.id,
+                                    title: child_doc.session.title,
+                                    turns,
+                                    spend,
+                                });
+                            }
+                        }
+                    }
+                }
                 self.documents.clear();
                 let result = json!({"session":document.session,"diagnostics":document.diagnostics,"page":document.page(None,"all","",0)});
                 self.documents.insert(path, document);

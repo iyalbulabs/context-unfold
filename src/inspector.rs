@@ -2,6 +2,10 @@
 mod codex_events;
 mod harness;
 mod summary;
+pub use summary::ChildSpend;
+pub fn spend_cards(cards: &[&Card]) -> summary::Spend {
+    summary::spend(cards).0
+}
 use crate::{
     Evidence, Item, Kind, Measurement, Source, baseline,
     catalog::{self, Provider, Session},
@@ -59,6 +63,7 @@ pub struct Card {
 pub struct Metric {
     pub count: usize,
     pub known_tokens: Option<u64>,
+    pub estimated_tokens: Option<u64>,
     pub unknown: usize,
 }
 #[derive(Debug, Default, Clone, Serialize)]
@@ -83,11 +88,16 @@ pub struct Page<'a> {
     pub rail: Vec<RailItem>,
     pub total: usize,
     pub known_text_tokens: Option<u64>,
+    pub estimated_text_tokens: Option<u64>,
     pub unknown_text_items: usize,
     pub spend: summary::Spend,
+    pub requests: Vec<summary::RequestSummary>,
     pub turn_summaries: Vec<summary::TurnSummary>,
     pub capabilities: summary::Capabilities,
     pub composition: Vec<summary::Composition>,
+    pub top_items: Vec<summary::HeavyItem>,
+    pub top_spikes: Vec<summary::RequestSpike>,
+    pub child_spend: Vec<summary::ChildSpend>,
     pub next: Option<usize>,
 }
 #[derive(Debug, Serialize)]
@@ -106,6 +116,7 @@ pub struct Document {
     observed: Evidence,
     encoding: Option<String>,
     pub inline_children: HashMap<String, Vec<Card>>,
+    pub child_spend: Vec<summary::ChildSpend>,
 }
 
 fn name(kind: &Kind) -> &'static str {
@@ -244,6 +255,7 @@ pub fn current_baseline(
         observed: Evidence::default(),
         encoding,
         inline_children: HashMap::new(),
+        child_spend: Vec::new(),
     })
 }
 
@@ -645,16 +657,28 @@ pub fn open(
         observed,
         encoding: resolved_encoding,
         inline_children: HashMap::new(),
+        child_spend: Vec::new(),
     })
 }
 
 fn add_metric(metric: &mut Metric, measurement: Option<&Measurement>) {
     metric.count += 1;
-    match measurement.and_then(|m| m.tokens) {
-        Some(tokens) => {
-            metric.known_tokens = Some(metric.known_tokens.unwrap_or_default() + tokens)
+    match measurement {
+        Some(Measurement {
+            tokens: Some(tokens),
+            ..
+        }) => {
+            metric.known_tokens = Some(metric.known_tokens.unwrap_or_default() + tokens);
+            metric.estimated_tokens = Some(metric.estimated_tokens.unwrap_or_default() + tokens);
         }
-        None => metric.unknown += 1,
+        Some(Measurement {
+            estimated_tokens: Some(est),
+            ..
+        }) => {
+            metric.estimated_tokens = Some(metric.estimated_tokens.unwrap_or_default() + est);
+            metric.unknown += 1;
+        }
+        _ => metric.unknown += 1,
     }
 }
 
@@ -704,12 +728,25 @@ fn stats(cards: &[&Card]) -> Stats {
         for card in cards.iter().filter(|card| {
             card.group.starts_with("Turn ") && !matches!(card.kind.as_str(), "turn" | "usage")
         }) {
-            match card.measurement.as_ref().and_then(|m| m.tokens) {
-                Some(tokens) => {
+            match card.measurement.as_ref() {
+                Some(Measurement {
+                    tokens: Some(tokens),
+                    ..
+                }) => {
                     result.turns.known_tokens =
-                        Some(result.turns.known_tokens.unwrap_or_default() + tokens)
+                        Some(result.turns.known_tokens.unwrap_or_default() + tokens);
+                    result.turns.estimated_tokens =
+                        Some(result.turns.estimated_tokens.unwrap_or_default() + tokens);
                 }
-                None => result.turns.unknown += 1,
+                Some(Measurement {
+                    estimated_tokens: Some(est),
+                    ..
+                }) => {
+                    result.turns.estimated_tokens =
+                        Some(result.turns.estimated_tokens.unwrap_or_default() + est);
+                    result.turns.unknown += 1;
+                }
+                _ => result.turns.unknown += 1,
             }
         }
     }
@@ -768,11 +805,14 @@ impl Document {
             }
         }
         let stats = stats(&scoped);
-        let (spend, _) = summary::spend(&scoped);
+        let (spend, requests) = summary::spend(&scoped);
         let turn_summaries = summary::turns(cards);
         let capabilities = summary::capabilities(&scoped, cards);
         let composition = summary::composition(&scoped);
+        let top_items = summary::top_items(&scoped);
+        let top_spikes = summary::top_spikes(&turn_summaries, &capabilities);
         let mut known_text_tokens = None;
+        let mut estimated_text_tokens = None;
         let mut unknown_text_items = 0;
         let mut unique = HashSet::new();
         for card in scoped
@@ -782,11 +822,19 @@ impl Document {
             if !unique.insert(&card.id) {
                 continue;
             }
-            match card.measurement.as_ref().and_then(|m| m.tokens) {
-                Some(tokens) => {
-                    known_text_tokens = Some(known_text_tokens.unwrap_or_default() + tokens)
+            if let Some(m) = card.measurement.as_ref() {
+                if let Some(tokens) = m.tokens {
+                    known_text_tokens = Some(known_text_tokens.unwrap_or_default() + tokens);
+                    estimated_text_tokens =
+                        Some(estimated_text_tokens.unwrap_or_default() + tokens);
+                } else if let Some(est) = m.estimated_tokens {
+                    estimated_text_tokens = Some(estimated_text_tokens.unwrap_or_default() + est);
+                    unknown_text_items += 1;
+                } else {
+                    unknown_text_items += 1;
                 }
-                None => unknown_text_items += 1,
+            } else {
+                unknown_text_items += 1;
             }
         }
         let filtered: Vec<_> = scoped
@@ -798,6 +846,16 @@ impl Document {
                         "skills" => card.kind == "skill",
                         "tool_definition" => card.kind == "tool_definition",
                         "tool_calls" => card.kind == "tool_call",
+                        "tool_results" => card.kind == "tool_result",
+                        "user_prompts" => {
+                            card.kind == "user_prompt"
+                                || (card.kind == "message" && card.label == "User message")
+                        }
+                        "messages" => matches!(
+                            card.kind.as_str(),
+                            "message" | "assistant_message" | "assistant_answer"
+                        ),
+                        "files" => card.kind == "file",
                         "mcp_calls" => card.kind == "mcp_call",
                         "commands" => card.kind == "command",
                         "available_skills" => {
@@ -834,11 +892,16 @@ impl Document {
                 .collect(),
             total,
             known_text_tokens,
+            estimated_text_tokens,
             unknown_text_items,
             spend,
+            requests,
             turn_summaries,
             capabilities,
             composition,
+            top_items,
+            top_spikes,
+            child_spend: self.child_spend.clone(),
             next: (offset + PAGE_SIZE < total).then_some(offset + PAGE_SIZE),
         }
     }
@@ -1145,5 +1208,6 @@ fn open_copilot(mut session: Session, encoding: Option<String>) -> io::Result<Do
         observed: Evidence::default(),
         encoding,
         inline_children,
+        child_spend: Vec::new(),
     })
 }

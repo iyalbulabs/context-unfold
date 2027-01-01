@@ -54,6 +54,7 @@ pub struct Measurement {
     pub bytes: usize,
     pub tokens: Option<u64>,
     pub tokenizer: Option<String>,
+    pub estimated_tokens: Option<u64>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -138,12 +139,23 @@ pub fn measure_text(text: &str, encoding: Option<&str>) -> Measurement {
         Some("o200k_base") => Some(tiktoken_rs::o200k_base_singleton()),
         _ => None,
     };
+    let tokens = tokenizer.map(|bpe| bpe.encode_ordinary(text).len() as u64);
+    let estimated_tokens = if tokens.is_some() {
+        None
+    } else {
+        Some(
+            tiktoken_rs::o200k_base_singleton()
+                .encode_ordinary(text)
+                .len() as u64,
+        )
+    };
     Measurement {
         characters: text.chars().count(),
         bytes: text.len(),
-        tokens: tokenizer.map(|bpe| bpe.encode_ordinary(text).len() as u64),
+        tokens,
         tokenizer: tokenizer
             .map(|_| format!("{} · tiktoken-rs 0.7.0", encoding.unwrap_or_default())),
+        estimated_tokens,
     }
 }
 

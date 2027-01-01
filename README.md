@@ -17,7 +17,7 @@ npm ci
 npm run build
 npm run package
 cd ..
-code --install-extension target/context-unfold-linux-x64-v0.5.vsix --force
+code --install-extension target/context-unfold-linux-x64-v0.6.0.vsix --force
 ```
 
 The Linux x64 filename is an example; the packaging command prints the platform-specific VSIX location.
@@ -45,7 +45,7 @@ Automatic discovery is on by default. Set `contextUnfold.autoDiscover` to false 
 | Antigravity and other opaque stores | Session metadata where known files can be enumerated; proprietary and credential-bearing databases are detected without decoding them. |
 | Copilot OTLP | Supported `gen_ai.operation.name` trace spans for chat requests, tool invocations and agent invocations, scalar usage/model/tool fields, span parentage for subagents. Debug log variants without these fields remain unsupported. |
 | Text accounting | Embedded tiktoken-rs BPE for known cl100k/o200k model mappings, exact character/byte counts, safe short excerpts, explicit previews, distinct scoped totals. Redacted and opaque bodies remain unknown. |
-| Editor | Harness-grouped session tree with origin labels and background filter, **Turn overview** (prompt → agent loop & token spend → response, per-request context growth), **Context window** breakdown (provider input/cached/fresh/output vs observable text volume & local skill/MCP capabilities), and chronological **Event timeline** with inline child branches and skills/tools filter rail. |
+| Editor | Harness-grouped session tree with origin labels and background filter; spend-first **Where Tokens Are Spent** workspace with interactive **Token Flame Chart** (Session Token Spend & Context Window Stack lenses, click-to-zoom, optional subagent root bars), **Biggest Context Window Jumps (+Δ)**, ranked component & heaviest-item breakdown, step-by-step **Back-and-Forth Request Flow** (carried-over prefix vs newly added items), and full **Raw Evidence & Skills** inspector. |
 
 The adapter never fabricates request context from chronological proximity. Provider-reported usage is shown separately from isolated known text counts. Copilot user-turn boundaries and Codex full request envelopes can be unavailable. Child text is scoped separately; missing child traces are marked unavailable. The local discovery and read adapters were checked against consented Codex, Copilot CLI and VS Code Chat records; counts and coverage only were inspected for validation. Claude Code and Gemini CLI adapters are fixture-tested. The bundled demo and regression fixtures are synthetic.
 

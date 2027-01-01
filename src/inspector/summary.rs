@@ -1,5 +1,6 @@
-//! Provider-reported request usage and local observable context composition.
-//! Never sum historical cumulative snapshots or infer request item inclusion.
+//! Provider-reported request usage, context spikes, back-and-forth request steps,
+//! and local observable context composition.
+//! Never sum historical cumulative snapshots or fabricate exact request envelopes.
 use super::*;
 
 #[derive(Debug, Default, Serialize, Clone)]
@@ -9,11 +10,13 @@ pub struct Spend {
     pub cached: Option<u64>,
     pub fresh_input: Option<u64>,
     pub output: Option<u64>,
+    pub first_input: Option<u64>,
     pub peak_input: Option<u64>,
     pub context_window: Option<u64>,
     pub legacy_observations: usize,
 }
-#[derive(Debug, Serialize)]
+
+#[derive(Debug, Serialize, Clone)]
 pub struct RequestSummary {
     pub id: String,
     pub line: Option<usize>,
@@ -23,7 +26,29 @@ pub struct RequestSummary {
     pub cached: Option<u64>,
     pub output: Option<u64>,
     pub fresh_input: Option<u64>,
+    pub carried_input: Option<u64>,
+    pub window_delta: Option<i64>,
 }
+
+#[derive(Debug, Serialize, Clone)]
+pub struct StepItem {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub line: Option<usize>,
+    pub tokens: Option<u64>,
+    pub estimated: bool,
+    pub bytes: usize,
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct RequestStep {
+    pub index: usize,
+    pub request: RequestSummary,
+    pub added_items: Vec<StepItem>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct TurnSummary {
     pub group: String,
@@ -42,7 +67,9 @@ pub struct TurnSummary {
     pub agents: usize,
     pub spend: Spend,
     pub requests: Vec<RequestSummary>,
+    pub steps: Vec<RequestStep>,
 }
+
 #[derive(Debug, Default, Serialize)]
 pub struct Capabilities {
     pub configured_instructions: usize,
@@ -56,14 +83,53 @@ pub struct Capabilities {
     pub executed_commands: usize,
     pub agent_branches: usize,
 }
+
 #[derive(Debug, Serialize)]
 pub struct Composition {
     pub category: &'static str,
+    pub filter: &'static str,
     pub items: usize,
     pub characters: usize,
     pub bytes: usize,
     pub tokens: Option<u64>,
+    pub estimated_tokens: Option<u64>,
     pub unknown: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeavyItem {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub group: String,
+    pub line: Option<usize>,
+    pub tokens: u64,
+    pub estimated: bool,
+    pub bytes: usize,
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RequestSpike {
+    pub request_index: usize,
+    pub group: String,
+    pub id: String,
+    pub line: Option<usize>,
+    pub model: Option<String>,
+    pub input: u64,
+    pub delta: i64,
+    pub fresh_input: Option<u64>,
+    pub cached: Option<u64>,
+    pub output: Option<u64>,
+    pub drivers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChildSpend {
+    pub id: String,
+    pub title: String,
+    pub turns: usize,
+    pub spend: Spend,
 }
 
 fn canonical(usage: &Usage) -> bool {
@@ -74,6 +140,7 @@ fn canonical(usage: &Usage) -> bool {
         || usage.scope == "Gemini recorded message usage"
         || usage.scope == "Saved chat history · input context not captured"
 }
+
 fn sum_known(values: &[Option<u64>]) -> Option<u64> {
     if values.is_empty() {
         return None;
@@ -82,10 +149,35 @@ fn sum_known(values: &[Option<u64>]) -> Option<u64> {
         .iter()
         .try_fold(0u64, |sum, value| sum.checked_add((*value)?))
 }
+
+fn card_token_count(card: &Card) -> Option<(u64, bool)> {
+    let m = card.measurement.as_ref()?;
+    if let Some(exact) = m.tokens {
+        Some((exact, false))
+    } else {
+        m.estimated_tokens.map(|est| (est, true))
+    }
+}
+
+fn short_preview(text: Option<&str>, limit: usize) -> Option<String> {
+    let raw = text?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = single_line.chars().take(limit).collect();
+    if single_line.chars().count() > limit {
+        Some(truncated + "…")
+    } else {
+        Some(truncated)
+    }
+}
+
 pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
     let mut seen = HashSet::new();
     let mut requests = Vec::new();
     let mut legacy = 0;
+    let mut prev_input: Option<u64> = None;
     for card in cards {
         let Some(usage) = &card.usage else {
             continue;
@@ -96,6 +188,15 @@ pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
         }
         if !seen.insert(&card.id) {
             continue;
+        }
+        let window_delta = match (usage.input, prev_input) {
+            (Some(curr), Some(prev)) => Some(curr as i64 - prev as i64),
+            (Some(curr), None) => Some(curr as i64),
+            _ => None,
+        };
+        let carried_input = prev_input;
+        if usage.input.is_some() {
+            prev_input = usage.input;
         }
         requests.push(RequestSummary {
             id: card.id.clone(),
@@ -109,24 +210,84 @@ pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
                 .input
                 .zip(usage.cached)
                 .and_then(|(input, cached)| input.checked_sub(cached)),
+            carried_input,
+            window_delta,
         });
     }
     let input: Vec<_> = requests.iter().map(|r| r.input).collect();
     let cached: Vec<_> = requests.iter().map(|r| r.cached).collect();
     let fresh: Vec<_> = requests.iter().map(|r| r.fresh_input).collect();
     let output: Vec<_> = requests.iter().map(|r| r.output).collect();
+    let first_input = requests.iter().find_map(|r| r.input);
     let result = Spend {
         requests: requests.len(),
         input: sum_known(&input),
         cached: sum_known(&cached),
         fresh_input: sum_known(&fresh),
         output: sum_known(&output),
+        first_input,
         peak_input: input.into_iter().flatten().max(),
         context_window: cards.iter().filter_map(|card| card.context_window).max(),
         legacy_observations: legacy,
     };
     (result, requests)
 }
+
+fn to_step_item(card: &Card) -> StepItem {
+    let (tokens, estimated) = card_token_count(card)
+        .map(|(t, e)| (Some(t), e))
+        .unwrap_or((None, false));
+    let bytes = card.measurement.as_ref().map(|m| m.bytes).unwrap_or(0);
+    StepItem {
+        id: card.id.clone(),
+        kind: card.kind.clone(),
+        label: card.label.clone(),
+        line: card.source.line,
+        tokens,
+        estimated,
+        bytes,
+        preview: short_preview(card.preview.as_deref(), 90),
+    }
+}
+
+fn build_steps(items: &[&Card], requests: &[RequestSummary]) -> Vec<RequestStep> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let mut pending = Vec::<StepItem>::new();
+    let req_ids: HashSet<&str> = requests.iter().map(|r| r.id.as_str()).collect();
+    let mut req_iter = requests.iter().enumerate().peekable();
+    let mut steps = Vec::with_capacity(requests.len());
+
+    for card in items {
+        if card.kind == "turn" {
+            continue;
+        }
+        if req_ids.contains(card.id.as_str()) {
+            if let Some((idx, req)) = req_iter.next() {
+                steps.push(RequestStep {
+                    index: idx + 1,
+                    request: req.clone(),
+                    added_items: std::mem::take(&mut pending),
+                });
+            }
+            continue;
+        }
+        if card.usage.is_some() {
+            continue;
+        }
+        pending.push(to_step_item(card));
+    }
+    for (idx, req) in req_iter {
+        steps.push(RequestStep {
+            index: idx + 1,
+            request: req.clone(),
+            added_items: std::mem::take(&mut pending),
+        });
+    }
+    steps
+}
+
 pub fn turns(cards: &[Card]) -> Vec<TurnSummary> {
     let mut groups = Vec::<(&str, Vec<&Card>)>::new();
     let mut indexes = HashMap::new();
@@ -137,6 +298,7 @@ pub fn turns(cards: &[Card]) -> Vec<TurnSummary> {
         });
         groups[index].1.push(card);
     }
+    let mut prev_session_input: Option<u64> = None;
     groups
         .into_iter()
         .map(|(group, items)| {
@@ -173,7 +335,17 @@ pub fn turns(cards: &[Card]) -> Vec<TurnSummary> {
                     }
                 }
             }
-            let (spend, requests) = spend(&items);
+            let (spend, mut requests) = spend(&items);
+            if let Some(first) = requests.first_mut() {
+                if let (Some(curr), Some(prev)) = (first.input, prev_session_input) {
+                    first.carried_input = Some(prev);
+                    first.window_delta = Some(curr as i64 - prev as i64);
+                }
+            }
+            if let Some(last_in) = requests.iter().rev().find_map(|r| r.input) {
+                prev_session_input = Some(last_in);
+            }
+            let steps = build_steps(&items, &requests);
             TurnSummary {
                 group: group.into(),
                 prompt: prompt.and_then(|card| card.preview.clone()),
@@ -191,10 +363,112 @@ pub fn turns(cards: &[Card]) -> Vec<TurnSummary> {
                 agents: items.iter().filter(|card| card.child_id.is_some()).count(),
                 spend,
                 requests,
+                steps,
             }
         })
         .collect()
 }
+
+pub fn top_items(cards: &[&Card]) -> Vec<HeavyItem> {
+    let mut items: Vec<_> = cards
+        .iter()
+        .filter(|card| {
+            !matches!(card.state.as_str(), "available" | "configured")
+                && !matches!(
+                    card.kind.as_str(),
+                    "turn" | "usage" | "request" | "agent" | "command"
+                )
+                && !(card.kind == "skill" && card.state == "discovered")
+        })
+        .filter_map(|card| {
+            let (tokens, estimated) = card_token_count(card)?;
+            if tokens == 0 {
+                return None;
+            }
+            let bytes = card.measurement.as_ref().map(|m| m.bytes).unwrap_or(0);
+            Some(HeavyItem {
+                id: card.id.clone(),
+                kind: card.kind.clone(),
+                label: card.label.clone(),
+                group: card.group.clone(),
+                line: card.source.line,
+                tokens,
+                estimated,
+                bytes,
+                preview: short_preview(card.preview.as_deref(), 100),
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| b.bytes.cmp(&a.bytes)));
+    items.truncate(8);
+    items
+}
+
+pub fn top_spikes(turns: &[TurnSummary], capabilities: &Capabilities) -> Vec<RequestSpike> {
+    let mut global_idx = 0usize;
+    let mut spikes = Vec::new();
+    for turn in turns {
+        for step in &turn.steps {
+            global_idx += 1;
+            let Some(input) = step.request.input else {
+                continue;
+            };
+            let delta = step.request.window_delta.unwrap_or(input as i64);
+            if delta <= 0 {
+                continue;
+            }
+            let mut drivers = Vec::new();
+            if global_idx == 1 {
+                drivers.push(format!(
+                    "Startup instructions & tool schemas{}",
+                    if capabilities.discovered_skills > 0 {
+                        format!(" + {} skill descriptors", capabilities.discovered_skills)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            let mut sorted_added = step.added_items.clone();
+            sorted_added.sort_by(|a, b| {
+                b.tokens
+                    .unwrap_or(0)
+                    .cmp(&a.tokens.unwrap_or(0))
+                    .then_with(|| b.bytes.cmp(&a.bytes))
+            });
+            for item in sorted_added.into_iter().take(3) {
+                if item.kind == "command" {
+                    continue;
+                }
+                let tok_note = match item.tokens {
+                    Some(t) if item.estimated => format!(" (~{t} est. tok)"),
+                    Some(t) => format!(" ({t} tok)"),
+                    None => String::new(),
+                };
+                drivers.push(format!("{}{}", item.label, tok_note));
+            }
+            if drivers.is_empty() {
+                drivers.push("Request framing or unlogged context update".into());
+            }
+            spikes.push(RequestSpike {
+                request_index: global_idx,
+                group: turn.group.clone(),
+                id: step.request.id.clone(),
+                line: step.request.line,
+                model: step.request.model.clone(),
+                input,
+                delta,
+                fresh_input: step.request.fresh_input,
+                cached: step.request.cached,
+                output: step.request.output,
+                drivers,
+            });
+        }
+    }
+    spikes.sort_by(|a, b| b.delta.cmp(&a.delta).then_with(|| b.input.cmp(&a.input)));
+    spikes.truncate(6);
+    spikes
+}
+
 pub fn capabilities(scoped: &[&Card], all_cards: &[Card]) -> Capabilities {
     let mut result = Capabilities::default();
     let mut skill_ids = HashSet::new();
@@ -261,56 +535,81 @@ pub fn capabilities(scoped: &[&Card], all_cards: &[Card]) -> Capabilities {
     result.mcp_references = mcp_refs.len();
     result
 }
+
 pub fn composition(cards: &[&Card]) -> Vec<Composition> {
-    let mut groups =
-        std::collections::BTreeMap::<&'static str, (usize, usize, usize, Option<u64>, usize)>::new(
-        );
+    #[derive(Default)]
+    struct Bucket {
+        filter: &'static str,
+        items: usize,
+        characters: usize,
+        bytes: usize,
+        tokens: Option<u64>,
+        estimated_tokens: Option<u64>,
+        unknown: usize,
+    }
+    let mut groups = std::collections::BTreeMap::<&'static str, Bucket>::new();
     for card in cards {
         // Current inventory is not historical model context.
         if matches!(card.state.as_str(), "available" | "configured") {
             continue;
         }
-        let name = match card.kind.as_str() {
-            "instruction" => "Instructions",
-            "skill" if card.state == "discovered" => {
-                "Skill catalog descriptors (<skills_instructions>)"
+        let (name, filter) = match card.kind.as_str() {
+            "tool_result" => ("Tool & command results", "tool_results"),
+            "tool_call" => ("Tool calls / arguments", "tool_calls"),
+            "skill" if card.state == "discovered" => (
+                "Skill catalog descriptors (<skills_instructions>)",
+                "discovered_skills",
+            ),
+            "skill" => ("Activated skills (SKILL.md read)", "observed_skills"),
+            "message" | "assistant_message" | "assistant_answer" => {
+                ("Assistant & conversation messages", "messages")
             }
-            "skill" => "Activated skills (SKILL.md read)",
-            "user_prompt" => "User prompts",
-            "message" | "assistant_message" | "assistant_answer" => "Conversation messages",
-            "tool_call" => "Tool calls / arguments",
-            "tool_result" => "Tool results",
-            "tool_definition" => "Tool definitions",
-            "file" => "File references",
-            "command" => "Observed commands",
-            "mcp_call" => "Observed MCP executions",
+            "user_prompt" => ("User prompts", "user_prompts"),
+            "instruction" => ("System & developer instructions", "instructions"),
+            "tool_definition" => ("Tool & MCP namespace definitions", "tool_definition"),
+            "mcp_call" => ("Observed MCP executions", "mcp_calls"),
+            "command" => ("Observed shell commands (via exec)", "commands"),
+            "file" => ("File references", "files"),
             _ => continue,
         };
         let entry = groups.entry(name).or_default();
-        entry.0 += 1;
+        entry.filter = filter;
+        entry.items += 1;
         if let Some(measurement) = card.measurement.as_ref() {
-            entry.1 += measurement.characters;
-            entry.2 += measurement.bytes;
+            entry.characters += measurement.characters;
+            entry.bytes += measurement.bytes;
             if let Some(tokens) = measurement.tokens {
-                entry.3 = Some(entry.3.unwrap_or_default() + tokens);
+                entry.tokens = Some(entry.tokens.unwrap_or_default() + tokens);
+            } else if let Some(est) = measurement.estimated_tokens {
+                entry.estimated_tokens = Some(entry.estimated_tokens.unwrap_or_default() + est);
+                entry.unknown += 1;
             } else {
-                entry.4 += 1;
+                entry.unknown += 1;
             }
         } else {
-            entry.4 += 1;
+            entry.unknown += 1;
         }
     }
-    groups
+    let mut out: Vec<_> = groups
         .into_iter()
-        .map(
-            |(category, (items, characters, bytes, tokens, unknown))| Composition {
-                category,
-                items,
-                characters,
-                bytes,
-                tokens,
-                unknown,
-            },
-        )
-        .collect()
+        .map(|(category, b)| Composition {
+            category,
+            filter: b.filter,
+            items: b.items,
+            characters: b.characters,
+            bytes: b.bytes,
+            tokens: b.tokens,
+            estimated_tokens: b.estimated_tokens,
+            unknown: b.unknown,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let a_tok = a.tokens.or(a.estimated_tokens).unwrap_or(0);
+        let b_tok = b.tokens.or(b.estimated_tokens).unwrap_or(0);
+        b_tok
+            .cmp(&a_tok)
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| b.items.cmp(&a.items))
+    });
+    out
 }
