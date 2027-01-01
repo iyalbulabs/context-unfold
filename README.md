@@ -1,25 +1,15 @@
 # Context Unfold
 
-**An Iyalbu Labs project · specification v0.1 · pre-implementation**
+**See what your agent sees, turn by turn.**
 
-A local-first, passive context flight recorder for coding agents. See what contributes to an agent's context, when it enters or leaves, and what evidence supports each attribution, without making additional model calls.
+Context Unfold is a focused, local-first context debugger by Iyalbu Labs. Inspect what is configured before the first prompt, what is observed in an existing session, how context items relate, and the offline token estimate for accessible text.
 
-- Startup configuration and observed request snapshots
-- Instruction, skill, tool and file provenance
-- Turn-by-turn timeline, visual evidence graph, and context diffs
-- Deterministic diagnostics with explicit unknowns
-- Rust-first core; integrations for CLI, IDE and desktop agents
+One window: **turn timeline → interactive evidence graph → item inspector**. Every observed connection has evidence; plausible reasons and unknowns are labeled honestly. No additional model calls, prompt injection, agent orchestration, optimization or cloud services.
 
-[Read the product and architecture specification](docs/SPEC.md).
+## Status
 
-## Project status
-
-Design and community review only. No implementation, benchmarks, or supported integrations are claimed yet. See the spec for acceptance criteria and roadmap.
+Specification v0.2 · pre-implementation. [Read the focused MVP specification](docs/SPEC.md). Adapter coverage and performance are not claimed until tested.
 
 ## Contributing
 
-Start with an issue for evidence-backed problems, design proposals, or sanitized fixtures. See [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed; no CLA required. Never share private prompts, credentials, or proprietary traces.
-
-## License
-
-[MIT](LICENSE) · Iyalbu Labs
+Fork, open a focused pull request and use sanitized fixtures. Main is protected; the administrator may bypass PR requirements during initial development. MIT licensed, no CLA. See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE).
