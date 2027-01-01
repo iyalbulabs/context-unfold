@@ -4,11 +4,11 @@
 
 Context Unfold is a free, MIT-licensed, local-first context debugger by Iyalbu Labs. Inspect current configuration and existing session evidence, follow relationships back to their sources, and count accessible text with an offline tokenizer.
 
-One window: **turn timeline → interactive evidence graph → item inspector**. Every observed relationship has source evidence. Historical capture and request inclusion may be incomplete.
+Target UX: **native VS Code session sidebar → Context Unfold editor → chronological context cards**. A compact stats header summarizes instructions, skills, tool calls, agents and turns with known text token subtotals. Subagent flows expand inline at their spawn event. Every observed relationship has source evidence; historical capture and request inclusion may be incomplete.
 
 ## Status
 
-Specification v0.2 · runnable MVP implementation. [Read the specification](docs/SPEC.md). The Codex rollout adapter supports the event types listed below. Full request envelopes and provider-side context are generally unavailable in rollout files.
+Specification v0.3 · VS Code-first design target; the existing runnable v0.2 prototype remains available while the new layout and adapters are implemented. [Read the specification](docs/SPEC.md). The Codex rollout adapter supports the event types listed below. Full request envelopes and provider-side context are generally unavailable in rollout files.
 
 ## Try the synthetic demo
 
@@ -39,7 +39,7 @@ Stop the server with Ctrl+C. The server binds to an ephemeral port on `127.0.0.1
 
 ## VS Code extension
 
-The extension opens the same debugger in an editor tab. Build and install a local VSIX for your platform:
+The current prototype opens the debugger in an editor tab. The v0.3 target adds a native Context Unfold Activity Bar session tree that can be moved to the Secondary Sidebar. Build and install a local VSIX for your platform:
 
 ```sh
 cargo build --release --locked
