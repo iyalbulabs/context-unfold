@@ -26,6 +26,7 @@ pub struct RequestSummary {
     pub cached: Option<u64>,
     pub output: Option<u64>,
     pub fresh_input: Option<u64>,
+    /// Previous recorded input size, not proven context carry-over.
     pub carried_input: Option<u64>,
     pub window_delta: Option<i64>,
 }
@@ -191,7 +192,7 @@ pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
         }
         let window_delta = match (usage.input, prev_input) {
             (Some(curr), Some(prev)) => Some(curr as i64 - prev as i64),
-            (Some(curr), None) => Some(curr as i64),
+            (Some(_), None) => None,
             _ => None,
         };
         let carried_input = prev_input;
@@ -219,6 +220,11 @@ pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
     let fresh: Vec<_> = requests.iter().map(|r| r.fresh_input).collect();
     let output: Vec<_> = requests.iter().map(|r| r.output).collect();
     let first_input = requests.iter().find_map(|r| r.input);
+    let peak_request = cards
+        .iter()
+        .filter(|card| card.usage.as_ref().is_some_and(canonical))
+        .filter_map(|card| Some((card.usage.as_ref()?.input?, card.context_window)))
+        .max_by_key(|(input, _)| *input);
     let result = Spend {
         requests: requests.len(),
         input: sum_known(&input),
@@ -227,7 +233,7 @@ pub fn spend(cards: &[&Card]) -> (Spend, Vec<RequestSummary>) {
         output: sum_known(&output),
         first_input,
         peak_input: input.into_iter().flatten().max(),
-        context_window: cards.iter().filter_map(|card| card.context_window).max(),
+        context_window: peak_request.and_then(|(_, capacity)| capacity),
         legacy_observations: legacy,
     };
     (result, requests)
@@ -373,12 +379,12 @@ pub fn top_items(cards: &[&Card]) -> Vec<HeavyItem> {
     let mut items: Vec<_> = cards
         .iter()
         .filter(|card| {
-            !matches!(card.state.as_str(), "available" | "configured")
-                && !matches!(
+            !(matches!(card.state.as_str(), "available" | "configured")
+                || matches!(
                     card.kind.as_str(),
                     "turn" | "usage" | "request" | "agent" | "command"
                 )
-                && !(card.kind == "skill" && card.state == "discovered")
+                || (card.kind == "skill" && card.state == "discovered"))
         })
         .filter_map(|card| {
             let (tokens, estimated) = card_token_count(card)?;
@@ -404,7 +410,7 @@ pub fn top_items(cards: &[&Card]) -> Vec<HeavyItem> {
     items
 }
 
-pub fn top_spikes(turns: &[TurnSummary], capabilities: &Capabilities) -> Vec<RequestSpike> {
+pub fn top_spikes(turns: &[TurnSummary], _capabilities: &Capabilities) -> Vec<RequestSpike> {
     let mut global_idx = 0usize;
     let mut spikes = Vec::new();
     for turn in turns {
@@ -413,21 +419,13 @@ pub fn top_spikes(turns: &[TurnSummary], capabilities: &Capabilities) -> Vec<Req
             let Some(input) = step.request.input else {
                 continue;
             };
-            let delta = step.request.window_delta.unwrap_or(input as i64);
+            let Some(delta) = step.request.window_delta else {
+                continue;
+            };
             if delta <= 0 {
                 continue;
             }
             let mut drivers = Vec::new();
-            if global_idx == 1 {
-                drivers.push(format!(
-                    "Startup instructions & tool schemas{}",
-                    if capabilities.discovered_skills > 0 {
-                        format!(" + {} skill descriptors", capabilities.discovered_skills)
-                    } else {
-                        String::new()
-                    }
-                ));
-            }
             let mut sorted_added = step.added_items.clone();
             sorted_added.sort_by(|a, b| {
                 b.tokens
@@ -447,7 +445,7 @@ pub fn top_spikes(turns: &[TurnSummary], capabilities: &Capabilities) -> Vec<Req
                 drivers.push(format!("{}{}", item.label, tok_note));
             }
             if drivers.is_empty() {
-                drivers.push("Request framing or unlogged context update".into());
+                drivers.push("No adjacent observable text item identifies the increase".into());
             }
             spikes.push(RequestSpike {
                 request_index: global_idx,
@@ -560,7 +558,10 @@ pub fn composition(cards: &[&Card]) -> Vec<Composition> {
                 "Skill catalog descriptors (<skills_instructions>)",
                 "discovered_skills",
             ),
-            "skill" => ("Activated skills (SKILL.md read)", "observed_skills"),
+            "skill" if card.state == "observed" => {
+                ("Observed skill reads / invocations", "observed_skills")
+            }
+            "skill" => ("Skill file references", "skill_references"),
             "message" | "assistant_message" | "assistant_answer" => {
                 ("Assistant & conversation messages", "messages")
             }
@@ -604,8 +605,14 @@ pub fn composition(cards: &[&Card]) -> Vec<Composition> {
         })
         .collect();
     out.sort_by(|a, b| {
-        let a_tok = a.tokens.or(a.estimated_tokens).unwrap_or(0);
-        let b_tok = b.tokens.or(b.estimated_tokens).unwrap_or(0);
+        let a_tok = a
+            .tokens
+            .unwrap_or_default()
+            .saturating_add(a.estimated_tokens.unwrap_or_default());
+        let b_tok = b
+            .tokens
+            .unwrap_or_default()
+            .saturating_add(b.estimated_tokens.unwrap_or_default());
         b_tok
             .cmp(&a_tok)
             .then_with(|| b.bytes.cmp(&a.bytes))

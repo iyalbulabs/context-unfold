@@ -225,19 +225,17 @@ impl Projector {
                     card.scope = scope;
                     card.reference = Some(resolved.clone());
                     card.timestamp = timestamp.clone();
-                    if let Ok(Some(header)) = baseline::skill_header(Path::new(&resolved)) {
-                        let (safe, redacted) = baseline::redact(&header);
-                        card.preview = Some(excerpt(&safe));
-                        if !redacted {
-                            card.measurement = Some(measure_text(&header, encoding));
-                        }
-                        if safe.len() <= self.budget {
-                            self.budget -= safe.len();
-                            card.detail = Some(safe);
-                        }
-                    } else {
-                        card.preview =
-                            Some(format!("Skill descriptor in session catalog · {resolved}"));
+                    // Measure the actual catalog entry in the authorized trace.
+                    // A path inside a log does not authorize reading that file.
+                    // Surrounding provider instructions are not rendered.
+                    let (safe, redacted) = baseline::redact(trimmed);
+                    card.preview = Some(excerpt(&safe));
+                    if !redacted {
+                        card.measurement = Some(measure_text(trimmed, encoding));
+                    }
+                    if safe.len() <= self.budget {
+                        self.budget -= safe.len();
+                        card.detail = Some(safe);
                     }
                     self.catalog_skills.push((name.to_owned(), resolved));
                     self.catalog_cards.push(card);
@@ -276,12 +274,12 @@ impl Projector {
         }
     }
 
-    pub(crate) fn observe_skill_reads(
+    pub(crate) fn observe_skill_reference(
         &mut self,
         command_text: &str,
         line: usize,
         time: Option<String>,
-        encoding: Option<&str>,
+        completed_read_command: bool,
     ) {
         if !command_text.contains("SKILL.md") {
             return;
@@ -293,23 +291,27 @@ impl Projector {
             .cloned()
             .collect();
         for (idx, (name, resolved)) in matches.into_iter().enumerate() {
+            let state = if completed_read_command {
+                "observed"
+            } else {
+                "referenced"
+            };
             if !self
                 .seen
-                .insert(format!("skill_read:{}:{resolved}", self.current_group))
+                .insert(format!("skill:{state}:{}:{resolved}", self.current_group))
             {
                 continue;
             }
             let mut card = self.card(line, "skill", name, time.clone());
-            card.id = format!("event:{line}:skill_read:{idx}");
-            card.state = "observed".into();
-            card.reference = Some(resolved.clone());
-            if let Ok(Some(header)) = baseline::skill_header(Path::new(&resolved)) {
-                let (safe, redacted) = baseline::redact(&header);
-                card.preview = Some(excerpt(&safe));
-                if !redacted {
-                    card.measurement = Some(measure_text(&header, encoding));
-                }
-            }
+            card.id = format!("event:{line}:skill_{state}:{idx}");
+            card.state = state.into();
+            card.reference = Some(resolved);
+            card.preview = Some(if completed_read_command {
+                "Successful recorded read command references this SKILL.md; loaded text and model inclusion are unverified".into()
+            } else {
+                "SKILL.md path referenced in recorded code; execution or activation is unverified"
+                    .into()
+            });
             self.extra.push(card);
         }
     }
@@ -487,6 +489,7 @@ impl Projector {
                     record.timestamp,
                 );
                 card.reference = Some(key);
+                let successful = command.exit_code == Some(0);
                 card.status = command
                     .status
                     .or_else(|| command.exit_code.map(|code| format!("Exit {code}")));
@@ -495,11 +498,21 @@ impl Projector {
                 }
                 if let Some(raw) = command.command {
                     if let Ok(text) = serde_json::from_str::<String>(raw.get()) {
-                        self.observe_skill_reads(&text, line, card.timestamp.clone(), encoding);
+                        self.observe_skill_reference(
+                            &text,
+                            line,
+                            card.timestamp.clone(),
+                            successful && read_command(&text),
+                        );
                         self.text(&mut card, &text, encoding);
                     } else if let Ok(parts) = serde_json::from_str::<Vec<String>>(raw.get()) {
                         let joined = parts.join(" ");
-                        self.observe_skill_reads(&joined, line, card.timestamp.clone(), encoding);
+                        self.observe_skill_reference(
+                            &joined,
+                            line,
+                            card.timestamp.clone(),
+                            successful && read_command(&joined),
+                        );
                         self.text(&mut card, &joined, encoding);
                     }
                 }
@@ -601,4 +614,14 @@ pub fn referenced_tools(text: &str) -> Vec<String> {
         }
     }
     names
+}
+
+fn read_command(text: &str) -> bool {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|part| {
+            matches!(
+                part,
+                "cat" | "sed" | "head" | "tail" | "less" | "rg" | "grep"
+            )
+        })
 }

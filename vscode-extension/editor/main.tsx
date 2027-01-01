@@ -78,8 +78,8 @@ function formatTime(value: string | null) {
 }
 
 function formatTokenLabel(exact: number | null | undefined, estimated?: number | null | undefined) {
+  if (estimated != null && (exact == null || estimated > exact)) return `~${estimated.toLocaleString()} est. tok${exact != null ? ' ('+exact.toLocaleString()+' known)' : ''}`;
   if (exact != null) return `${exact.toLocaleString()} tok`;
-  if (estimated != null) return `~${estimated.toLocaleString()} est. tok`;
   return '—';
 }
 
@@ -101,148 +101,60 @@ function InlineSourcePreview({ sessionPath, branch, cardId }: { sessionPath: str
   return <pre class="inline-pre">{text}</pre>;
 }
 
+// The spend chart uses only reported response components. Missing usage is
+// never replaced with local estimates or a fabricated nonzero flame width.
 function buildSpendFlameTree(page: Page, includeSubagents: boolean): FlameNode | null {
-  const parentTotal = (page.spend.input || 0) + (page.spend.output || 0);
-  const buildTurnNodes = (): FlameNode[] => {
-    if (page.turn_summaries.length > 0) {
-      return page.turn_summaries.map(turn => {
-        const turnIn = turn.spend.input || 0;
-        const turnOut = turn.spend.output || 0;
-        const turnVal = turnIn + turnOut;
-        const reqChildren: FlameNode[] = turn.steps.map(step => {
-          const r = step.request;
-          const rIn = r.input || 0;
-          const rOut = r.output || 0;
-          const rCached = Math.min(rIn, r.cached || 0);
-          const rFresh = Math.max(0, rIn - rCached);
-          const rVal = rIn + rOut;
-          const parts: FlameNode[] = [];
-          if (rCached > 0) {
-            parts.push({
-              id: `${r.id}:cached`,
-              label: `Carried / cached prefix (${compactNum(rCached)})`,
-              shortLabel: `Cached ${compactNum(rCached)}`,
-              value: rCached,
-              tone: 'cached',
-              subtitle: `${number(rCached)} cached input tokens reused from earlier steps`,
-              turnGroup: turn.group,
-              requestId: r.id,
-            });
-          }
-          if (rFresh > 0) {
-            const topAdded = step.added_items.filter(i => i.kind !== 'command').slice(0, 3).map(i => i.label).join(', ');
-            parts.push({
-              id: `${r.id}:fresh`,
-              label: `Fresh input (${compactNum(rFresh)})`,
-              shortLabel: `Fresh ${compactNum(rFresh)}`,
-              value: rFresh,
-              tone: 'fresh',
-              subtitle: `${number(rFresh)} uncached input tokens${topAdded ? ' · ' + topAdded : ''}`,
-              turnGroup: turn.group,
-              requestId: r.id,
-            });
-          }
-          if (rOut > 0) {
-            parts.push({
-              id: `${r.id}:out`,
-              label: `Model output (${compactNum(rOut)})`,
-              shortLabel: `Out ${compactNum(rOut)}`,
-              value: rOut,
-              tone: 'output',
-              subtitle: `${number(rOut)} generated output tokens`,
-              turnGroup: turn.group,
-              requestId: r.id,
-            });
-          }
-          const deltaStr = r.window_delta != null ? (r.window_delta >= 0 ? `+${number(r.window_delta)}` : number(r.window_delta)) : '';
-          return {
-            id: `req:${r.id}`,
-            label: `Req #${step.index} (${compactNum(rVal)})`,
-            shortLabel: `#${step.index}`,
-            value: Math.max(1, rVal),
-            tone: rFresh > rCached ? 'fresh' : 'tools',
-            subtitle: `${turn.group} · Response #${step.index} · Input ${number(r.input)} (${number(r.cached)} cached, ${number(r.fresh_input)} fresh) · Output ${number(r.output)}${deltaStr ? ' · Window Δ ' + deltaStr : ''}`,
-            detail: step.added_items.length ? `Preceded by: ${step.added_items.map(i => i.label).slice(0, 4).join(', ')}` : undefined,
-            turnGroup: turn.group,
-            requestId: r.id,
-            children: parts.length ? parts : undefined,
-          };
-        });
-        const promptPreview = turn.prompt ? (turn.prompt.length > 42 ? turn.prompt.slice(0, 42) + '…' : turn.prompt) : 'No prompt text';
-        return {
-          id: `turn:${turn.group}`,
-          label: `${turn.group} · ${promptPreview} (${compactNum(turnVal)})`,
-          shortLabel: turn.group,
-          value: Math.max(1, turnVal),
-          tone: 'turn' as const,
-          subtitle: `${turn.group}: ${number(turnIn)} input (${number(turn.spend.cached)} cached, ${number(turn.spend.fresh_input)} fresh) + ${number(turnOut)} output across ${turn.spend.requests} requests`,
-          detail: turn.prompt ? `Prompt: "${promptPreview}"` : undefined,
-          turnGroup: turn.group,
-          children: reqChildren.length ? reqChildren : undefined,
-        };
-      }).filter(n => n.value > 0);
+  const recordedValue = (input: number | null, output: number | null) => (input ?? 0) + (output ?? 0);
+  function requestNode(r: RequestSummary, index: number, turnGroup?: string, observed: StepItem[] = []): FlameNode | null {
+    const value = recordedValue(r.input, r.output);
+    if (value <= 0) return null;
+    const parts: FlameNode[] = [];
+    if (r.input != null && r.input > 0) {
+      if (r.cached == null || r.fresh_input == null) {
+        parts.push({id:r.id+':input',label:'Reported input · cache split unavailable',shortLabel:'Input',value:r.input,tone:'tools',
+          subtitle:number(r.input)+' provider-reported input tokens; cache breakdown unavailable',turnGroup,requestId:r.id});
+      } else {
+        if (r.cached > 0) parts.push({id:r.id+':cached',label:'Cached input ('+compactNum(r.cached)+')',shortLabel:'Cached',value:r.cached,tone:'cached',
+          subtitle:number(r.cached)+' reported cached input tokens',turnGroup,requestId:r.id});
+        if (r.fresh_input > 0) parts.push({id:r.id+':uncached',label:'Uncached input ('+compactNum(r.fresh_input)+')',shortLabel:'Uncached',value:r.fresh_input,tone:'fresh',
+          subtitle:number(r.fresh_input)+' reported uncached input tokens; item attribution unavailable',turnGroup,requestId:r.id});
+      }
     }
-    if (page.requests.length > 0) {
-      return page.requests.map((r, idx) => {
-        const val = (r.input || 0) + (r.output || 0);
-        return {
-          id: `req:${r.id}`,
-          label: `Req #${idx + 1} (${compactNum(val)})`,
-          shortLabel: `#${idx + 1}`,
-          value: Math.max(1, val),
-          tone: 'tools' as const,
-          subtitle: `Response #${idx + 1} · Input ${number(r.input)} (${number(r.cached)} cached) · Output ${number(r.output)}`,
-          requestId: r.id,
-        };
-      });
-    }
-    return [];
-  };
-
-  const turnNodes = buildTurnNodes();
-  if (parentTotal === 0 && turnNodes.length === 0) return null;
-  const computedParent = parentTotal || turnNodes.reduce((s, n) => s + n.value, 0);
-
-  if (includeSubagents && page.child_spend.length > 0) {
-    const childNodes: FlameNode[] = page.child_spend.map(child => {
-      const cVal = (child.spend.input || 0) + (child.spend.output || 0);
-      return {
-        id: `subagent:${child.id}`,
-        label: `Subagent · ${child.title} (${compactNum(cVal)})`,
-        shortLabel: child.title,
-        value: Math.max(1, cVal),
-        tone: 'subagent' as const,
-        subtitle: `Child subagent "${child.title}" · ${number(child.spend.input)} input (${number(child.spend.cached)} cached) + ${number(child.spend.output)} output across ${child.spend.requests} requests`,
-      };
-    }).filter(c => c.value > 1);
-    const parentNode: FlameNode = {
-      id: 'parent-session',
-      label: `Main Session (${compactNum(computedParent)})`,
-      shortLabel: 'Main Session',
-      value: computedParent,
-      tone: 'turn',
-      subtitle: `Parent session · ${number(page.spend.input)} input + ${number(page.spend.output)} output across ${page.spend.requests} requests`,
-      children: turnNodes,
-    };
-    const combined = computedParent + childNodes.reduce((s, c) => s + c.value, 0);
-    return {
-      id: 'root-all',
-      label: `Main Session + ${childNodes.length} Subagents (${compactNum(combined)} total tokens)`,
-      value: combined,
-      tone: 'root',
-      subtitle: `Combined parent + child agent token processing (${number(combined)} tokens — child windows run independently)`,
-      children: [parentNode, ...childNodes],
-    };
+    if (r.output != null && r.output > 0) parts.push({id:r.id+':output',label:'Model output ('+compactNum(r.output)+')',shortLabel:'Output',value:r.output,tone:'output',
+      subtitle:number(r.output)+' reported output tokens',turnGroup,requestId:r.id});
+    return {id:'req:'+r.id,label:'Response #'+index+' ('+compactNum(value)+')',shortLabel:'#'+index,value,tone:'tools',
+      subtitle:(turnGroup?turnGroup+' · ':'')+'Input '+number(r.input)+' · Cached '+number(r.cached)+' · Uncached '+number(r.fresh_input)+' · Output '+number(r.output),
+      detail:observed.length?'Events before usage record: '+observed.slice(0,4).map(item=>item.label).join(', '):undefined,
+      turnGroup,requestId:r.id,children:parts};
   }
-
-  return {
-    id: 'root-session',
-    label: `Total Session Spend · ${number(computedParent)} tokens (${page.spend.requests} model calls)`,
-    value: computedParent,
-    tone: 'root',
-    subtitle: `${number(page.spend.input)} input (${number(page.spend.cached)} cached carry-over, ${number(page.spend.fresh_input)} fresh) + ${number(page.spend.output)} output`,
-    children: turnNodes,
-  };
+  const represented=new Set<string>();
+  const turnNodes:FlameNode[]=[];
+  for (const turn of page.turn_summaries) {
+    const children=turn.steps.flatMap(step=>{
+      represented.add(step.request.id);
+      const node=requestNode(step.request,step.index,turn.group,step.added_items);
+      return node?[node]:[];
+    });
+    const value=children.reduce((sum,node)=>sum+node.value,0);
+    if(value>0)turnNodes.push({id:'turn:'+turn.group,label:turn.group+' · '+(turn.prompt||'Prompt unavailable').slice(0,60)+' ('+compactNum(value)+')',shortLabel:turn.group,value,tone:'turn',
+      subtitle:'Reported input '+number(turn.spend.input)+' · reported output '+number(turn.spend.output)+' across '+turn.spend.requests+' responses',turnGroup:turn.group,children});
+  }
+  const ungrouped=page.requests.filter(item=>!represented.has(item.id)).flatMap((item,index)=>{const node=requestNode(item,index+1);return node?[node]:[];});
+  if(ungrouped.length)turnNodes.push({id:'ungrouped',label:'Responses outside recorded turns',shortLabel:'Ungrouped',value:ungrouped.reduce((sum,node)=>sum+node.value,0),tone:'turn',subtitle:'Provider-reported usage without an explicit user turn boundary',children:ungrouped});
+  const parentTotal=turnNodes.reduce((sum,node)=>sum+node.value,0);
+  if(parentTotal<=0)return null;
+  const partial=page.spend.input==null||page.spend.output==null;
+  const parentNode:FlameNode={id:'parent-session',label:(partial?'Main session · reported subtotal':'Main session')+' ('+compactNum(parentTotal)+')',shortLabel:'Session',value:parentTotal,tone:'root',
+    subtitle:'Reported input '+number(page.spend.input)+' + output '+number(page.spend.output)+'; cache is included in input',children:turnNodes};
+  if(includeSubagents&&page.child_spend.length){
+    const children:FlameNode[]=page.child_spend.flatMap(child=>{
+      const value=recordedValue(child.spend.input,child.spend.output);
+      return value>0?[{id:'subagent:'+child.id,label:child.title+' ('+compactNum(value)+')',shortLabel:child.title,value,tone:'subagent' as const,subtitle:'Separate child session · reported input '+number(child.spend.input)+' · output '+number(child.spend.output)}]:[];
+    });
+    if(children.length)return {id:'root-all',label:'Reported parent + child token components',value:parentTotal+children.reduce((sum,node)=>sum+node.value,0),tone:'root',
+      subtitle:'Separate session requests combined; missing usage is excluded',children:[parentNode,...children]};
+  }
+  return parentNode;
 }
 
 function buildContextFlameTree(page: Page): FlameNode | null {
@@ -257,7 +169,7 @@ function buildContextFlameTree(page: Page): FlameNode | null {
   const compNodes: FlameNode[] = [];
   for (const comp of page.composition) {
     if (comp.filter === 'commands') continue; // avoid duplicating exec wrapper volume
-    const tok = comp.tokens ?? comp.estimated_tokens ?? 0;
+    const tok = (comp.tokens ?? 0) + (comp.estimated_tokens ?? 0);
     if (tok <= 0) continue;
     const matchingHeavy: FlameNode[] = page.top_items
       .filter(item => {
@@ -297,75 +209,20 @@ function buildContextFlameTree(page: Page): FlameNode | null {
       shortLabel: comp.category.split(' ')[0],
       value: tok,
       tone: toneFor(comp.filter),
-      subtitle: `${comp.items} records · ${comp.tokens != null ? number(comp.tokens) + ' tok' : '~' + number(comp.estimated_tokens) + ' est. tok'} · ${formatBytes(comp.bytes)}`,
+      subtitle: `${comp.items} records · ${number(comp.tokens)} model-matched text tokens · ${number(comp.estimated_tokens)} estimated text tokens · ${comp.unknown} without exact model counts`,
       filterKey: comp.filter,
       children: matchingHeavy.length ? matchingHeavy : undefined,
     });
-  }
-
-  const skillCatalogNode = compNodes.find(n => n.id === 'comp:discovered_skills');
-  const turnCompNodes = compNodes.filter(n => n.id !== 'comp:discovered_skills');
-  const skillCatalogTok = skillCatalogNode?.value || 0;
-  const firstInput = page.spend.first_input || 0;
-  const peakInput = page.spend.peak_input || 0;
-
-  if (firstInput > 0 && peakInput >= firstInput) {
-    const unloggedBase = Math.max(0, firstInput - skillCatalogTok);
-    const startupChildren: FlameNode[] = [];
-    if (unloggedBase > 0) {
-      startupChildren.push({
-        id: 'startup-system-schemas',
-        label: `Base System Prompt, Rules & Tool Schemas (~${compactNum(unloggedBase)})`,
-        shortLabel: 'System & Schemas',
-        value: unloggedBase,
-        tone: 'system',
-        subtitle: `~${number(unloggedBase)} tokens in Request #1 baseline from withheld provider system instructions & ${page.capabilities.discovered_tools} tool/MCP JSON schemas`,
-      });
-    }
-    if (skillCatalogNode) startupChildren.push(skillCatalogNode);
-
-    const startupGroup: FlameNode = {
-      id: 'startup-prefix',
-      label: `Request #1 Startup Baseline (${compactNum(firstInput)})`,
-      shortLabel: 'Startup Baseline',
-      value: firstInput,
-      tone: 'system',
-      subtitle: `Request #1 started at ${number(firstInput)} input tokens before tool execution (${number(skillCatalogTok)} in skill catalog + ~${number(unloggedBase)} system prompt & schemas)`,
-      children: startupChildren,
-    };
-
-    const obsTurnSum = turnCompNodes.reduce((s, n) => s + n.value, 0);
-    const rootChildren: FlameNode[] = [startupGroup];
-    if (obsTurnSum > 0) {
-      rootChildren.push({
-        id: 'accumulated-turns',
-        label: `Observable Turn & Tool Loop Text (~${compactNum(obsTurnSum)})`,
-        shortLabel: 'Turn & Tool Text',
-        value: obsTurnSum,
-        tone: 'results',
-        subtitle: `~${number(obsTurnSum)} local text tokens observed across prompts, messages, tool calls & tool outputs (peak single-request growth: +${number(peakInput - firstInput)})`,
-        children: turnCompNodes,
-      });
-    }
-    const total = rootChildren.reduce((s, n) => s + n.value, 0);
-    return {
-      id: 'context-root',
-      label: `Context Window Composition · Peak Request ${number(peakInput)}${page.spend.context_window ? ' / ' + compactNum(page.spend.context_window) : ''} tokens`,
-      value: total,
-      tone: 'root',
-      subtitle: `Startup baseline (${number(firstInput)} tok on Req #1) + observable conversation & tool items (~${number(obsTurnSum)} tok across session)`,
-      children: rootChildren,
-    };
   }
 
   if (!compNodes.length) return null;
   const total = compNodes.reduce((s, n) => s + n.value, 0);
   return {
     id: 'context-root-local',
-    label: `Observable Context Items (~${number(total)} text tokens)`,
+    label: `Observable session text (~${number(total)} local tokens)`,
     value: total,
     tone: 'root',
-    subtitle: `Local BPE token breakdown across ${compNodes.length} observable categories`,
+    subtitle: `Local counts across ${compNodes.length} historical record categories; not a model request decomposition. Peak reported input: ${number(page.spend.peak_input)} tokens.`,
     children: compNodes,
   };
 }
@@ -472,7 +329,7 @@ function TokenFlameChart({
       <div class="flame-header">
         <div>
           <h2>Token Flame Chart</h2>
-          <span class="muted">Width = token volume · Click any bar to zoom &amp; inspect</span>
+          <span class="muted">{lens === "spend" ? "Widths represent reported token components. Click a bar to inspect." : "Widths represent local text evidence across the session. Actual request composition is unavailable."}</span>
         </div>
         <div class="flame-controls">
           {lens === 'spend' && page.child_spend.length > 0 && (
@@ -486,7 +343,7 @@ function TokenFlameChart({
               Session Token Spend
             </button>
             <button class={lens === 'window' ? 'selected' : ''} onClick={() => { onLens('window'); setZoomNodeId(null); }}>
-              Context Window Stack
+              Observable Context Text
             </button>
           </div>
         </div>
@@ -513,6 +370,7 @@ function TokenFlameChart({
         </div>
       )}
 
+      {lens === "window" && <p class="muted">The provider reports the entire request input. The bars below cover measured or estimated observable session text only; withheld context, formatting, and exact per-request inclusion are unknown.</p>}
       <div class="flame-readout">
         <div class="readout-main">
           <strong>{inspected.label}</strong>
@@ -549,14 +407,14 @@ function TokenFlameChart({
         {lens === 'spend' ? (
           <>
             <span><i class="swatch tone-turn" />Turn</span>
-            <span><i class="swatch tone-cached" />Carried / Cached prefix</span>
-            <span><i class="swatch tone-fresh" />Fresh input added</span>
+            <span><i class="swatch tone-cached" />Reported cached input</span>
+            <span><i class="swatch tone-fresh" />Uncached input</span>
             <span><i class="swatch tone-output" />Model output</span>
             {page.child_spend.length > 0 && <span><i class="swatch tone-subagent" />Child subagent</span>}
           </>
         ) : (
           <>
-            <span><i class="swatch tone-system" />System prompt &amp; schemas</span>
+            <span><i class="swatch tone-system" />Instruction / tool metadata</span>
             <span><i class="swatch tone-skills" />Skill catalog &amp; reads</span>
             <span><i class="swatch tone-results" />Tool &amp; command results</span>
             <span><i class="swatch tone-tools" />Tool calls / arguments</span>
@@ -572,9 +430,9 @@ function HeroKpiStrip({ page }: { page: Page }) {
   const s = page.spend;
   const totalIn = s.input || 0;
   const totalOut = s.output || 0;
-  const grandTotal = s.input != null || s.output != null ? totalIn + totalOut : null;
+  const grandTotal = s.input != null && s.output != null ? totalIn + totalOut : null;
   const cached = s.cached || 0;
-  const fresh = s.fresh_input != null ? s.fresh_input : Math.max(0, totalIn - cached);
+  const fresh = s.fresh_input ?? 0;
   const cachePct = totalIn > 0 && s.cached != null ? ((cached / totalIn) * 100).toFixed(1) : null;
   const freshPct = totalIn > 0 && s.fresh_input != null ? ((fresh / totalIn) * 100).toFixed(1) : null;
   const winPct = s.peak_input != null && s.context_window ? Math.min(100, (s.peak_input / s.context_window) * 100) : null;
@@ -586,22 +444,22 @@ function HeroKpiStrip({ page }: { page: Page }) {
     <section class="hero-strip">
       <div class="kpi-grid">
         <div class="kpi-card">
-          <small>Total Tokens Processed</small>
-          <strong>{grandTotal != null ? number(grandTotal) : formatTokenLabel(page.known_text_tokens, page.estimated_text_tokens)}</strong>
+          <small>Reported tokens processed</small>
+          <strong>{number(grandTotal)}</strong>
           <span>
             {s.requests ? `${s.requests} model responses` : `${page.total} observable records`}
             {subagentTotal > 0 ? ` · +${compactNum(subagentTotal)} in ${page.child_spend.length} subagents` : ''}
           </span>
         </div>
         <div class="kpi-card tone-text-cached">
-          <small>Carried Back &amp; Forth (Cached)</small>
+          <small>Reported cached input</small>
           <strong>{number(s.cached)}</strong>
-          <span>{cachePct != null ? `${cachePct}% of input reused from prior steps` : 'Provider cache breakdown unavailable'}</span>
+          <span>{cachePct != null ? `${cachePct}% of reported input cached` : 'Provider cache breakdown unavailable'}</span>
         </div>
         <div class="kpi-card tone-text-fresh">
-          <small>Fresh Input Added</small>
+          <small>Uncached input</small>
           <strong>{number(s.fresh_input)}</strong>
-          <span>{freshPct != null ? `${freshPct}% newly sent prompts & tool data` : s.first_input != null ? `Req #1 started at ${number(s.first_input)}` : 'Uncached input delta'}</span>
+          <span>{freshPct != null ? `${freshPct}% of reported input uncached` : s.first_input != null ? `Req #1 started at ${number(s.first_input)}` : 'Cache split unavailable'}</span>
         </div>
         <div class="kpi-card tone-text-output">
           <small>Output &amp; Peak Context Window</small>
@@ -613,7 +471,7 @@ function HeroKpiStrip({ page }: { page: Page }) {
         </div>
       </div>
 
-      {barDenom > 0 && (
+      {barDenom > 0 && s.cached != null && s.fresh_input != null && s.output != null && (
         <div class="carry-bar-wrap">
           <div class="carry-bar" title="Proportion of total processed tokens: Cached carry-over vs Fresh input vs Output">
             {cached > 0 && <div class="seg tone-cached" style={{ width: `${(cached / barDenom) * 100}%` }} />}
@@ -621,8 +479,8 @@ function HeroKpiStrip({ page }: { page: Page }) {
             {totalOut > 0 && <div class="seg tone-output" style={{ width: `${(totalOut / barDenom) * 100}%` }} />}
           </div>
           <div class="carry-caption">
-            <span><strong>Why total input is large:</strong> Every request re-sends the growing conversation stack ({cachePct || '0'}% served from prompt cache).</span>
-            {s.first_input != null && <span>Request #1 baseline overhead: <strong>{number(s.first_input)} tokens</strong></span>}
+            <span><strong>Repeated request input:</strong> The provider reports {cachePct}% of processed input as cached. This is a subset of total input.</span>
+            {s.first_input != null && <span>First recorded request input: <strong>{number(s.first_input)} tokens</strong></span>}
           </div>
         </div>
       )}
@@ -647,13 +505,13 @@ function SpendDiagnosticsGrid({
   onJumpRequest: (reqId: string, group: string) => void;
   onOpenFilter: (filter: string, targetScope?: string) => void;
 }) {
-  const maxCompTok = Math.max(1, ...page.composition.map(c => c.tokens ?? c.estimated_tokens ?? 0));
+  const maxCompTok = Math.max(1, ...page.composition.map(c => (c.tokens ?? 0) + (c.estimated_tokens ?? 0)));
   return (
     <section class="diag-grid">
       <div class="diag-panel">
         <div class="panel-head">
           <h3>Biggest Context Window Jumps (+Δ)</h3>
-          <span class="muted">Which requests expanded the context</span>
+          <span class="muted">Largest increases between consecutive reported inputs</span>
         </div>
         {!page.top_spikes.length && <p class="muted">Per-request input deltas are unavailable for this record.</p>}
         <div class="spike-list">
@@ -663,7 +521,7 @@ function SpendDiagnosticsGrid({
                 <strong>{spike.group} · Req #{spike.request_index}</strong>
                 <span class="delta-pill">+{number(spike.delta)} tok → {compactNum(spike.input)} window</span>
               </div>
-              <div class="spike-drivers">{spike.drivers.join(' · ')}</div>
+              <div class="spike-drivers">Observed before usage record: {spike.drivers.join(' · ')}</div>
             </button>
           ))}
         </div>
@@ -692,19 +550,19 @@ function SpendDiagnosticsGrid({
 
       <div class="diag-panel">
         <div class="panel-head">
-          <h3>Where Observable Context Lives</h3>
-          <span class="muted">Ranked by local BPE token volume</span>
+          <h3>Observable context evidence</h3>
+          <span class="muted">Local text counts; request inclusion unknown</span>
         </div>
         {!page.composition.length && <p class="muted">No observable text records in this session.</p>}
         <div class="comp-bars">
           {page.composition.filter(c => c.filter !== 'commands').map(comp => {
-            const tok = comp.tokens ?? comp.estimated_tokens;
+            const tok = comp.tokens == null && comp.estimated_tokens == null ? null : (comp.tokens ?? 0) + (comp.estimated_tokens ?? 0);
             const pct = tok != null ? Math.max(2, (tok / maxCompTok) * 100) : 0;
             return (
               <button key={comp.category} class="comp-bar-row" onClick={() => onOpenFilter(comp.filter)}>
                 <div class="comp-bar-labels">
                   <span><strong>{comp.category}</strong> <small>({comp.items})</small></span>
-                  <span>{comp.tokens != null ? `${number(comp.tokens)} tok` : comp.estimated_tokens != null ? `~${number(comp.estimated_tokens)} est. tok` : formatBytes(comp.bytes || 0)}</span>
+                  <span>{tok != null ? `${comp.estimated_tokens != null ? "~" : ""}${number(tok)} text tok` : "Text count unknown"}</span>
                 </div>
                 <div class="comp-track"><div class="comp-fill" style={{ width: `${pct}%` }} /></div>
               </button>
@@ -736,7 +594,7 @@ function SpendDiagnosticsGrid({
 
         <div class="capability-pills">
           <button onClick={() => onOpenFilter('discovered_skills')}>Skills in catalog: <strong>{page.capabilities.discovered_skills}</strong></button>
-          <button onClick={() => onOpenFilter('observed_skills')}>Skills activated: <strong>{page.capabilities.observed_skills}</strong></button>
+          <button onClick={() => onOpenFilter('observed_skills')}>Observed skill reads / activations: <strong>{page.capabilities.observed_skills}</strong></button>
           <button onClick={() => onOpenFilter('available_skills', 'Current harness inventory')}>Global/disk skills: <strong>{page.capabilities.available_skills}</strong></button>
           <button onClick={() => onOpenFilter('mcp_calls')}>MCP calls: <strong>{page.capabilities.observed_mcp}</strong></button>
         </div>
@@ -773,7 +631,7 @@ function TurnBackAndForthList({
       <div class="flow-header">
         <div>
           <h2>Back-and-Forth Turn &amp; Request Flow {zoomTurn ? `(${zoomTurn})` : `(${turns.length} turns)`}</h2>
-          <span class="muted">See what entered the context at each step and how much was carried over into the next model call</span>
+          <span class="muted">Recorded events before each reported response; request inclusion is unavailable</span>
         </div>
         {zoomTurn && <button onClick={() => onZoomTurn(null)}>Show all {page.turn_summaries.length} turns</button>}
       </div>
@@ -807,7 +665,7 @@ function TurnBackAndForthList({
             {turn.steps.length > 0 && (
               <details class="steps-details" open={defaultExpandSteps}>
                 <summary>
-                  Back-and-forth context loop ({turn.steps.length} model request{turn.steps.length === 1 ? '' : 's'}) — inspect carried vs newly added items
+                  Back-and-forth context loop ({turn.steps.length} model request{turn.steps.length === 1 ? '' : 's'}) — inspect recorded events and reported usage
                 </summary>
                 <div class="steps-list">
                   {turn.steps.map(step => {
@@ -821,11 +679,11 @@ function TurnBackAndForthList({
                       <div key={r.id} id={`req-step-${r.id}`} class={`step-row ${isHighlighted ? 'highlighted' : ''}`}>
                         <div class="step-added">
                           <div class="step-label">
-                            {r.carried_input != null && <span class="carried-tag">↪ {compactNum(r.carried_input)} carried over</span>}
+                            {r.carried_input != null && <span class="carried-tag">↪ Previous input: {compactNum(r.carried_input)}</span>}
                             <span>+ {rawVisible.length ? `${rawVisible.length} observed item${rawVisible.length === 1 ? '' : 's'} before call` : 'Request dispatch'}</span>
                           </div>
                           <div class="step-chips">
-                            {toolDefs.length > 2 && <span class="badge">{toolDefs.length} tool schemas discovered</span>}
+                            {toolDefs.length > 2 && <span class="badge">{toolDefs.length} tool definitions discovered</span>}
                             {visibleItems.map(item => {
                               const active = openItemId === item.id;
                               return (
@@ -857,7 +715,7 @@ function TurnBackAndForthList({
                           <div class="resp-metrics">
                             <span>Window: <strong>{number(r.input)}</strong></span>
                             <span>Cached: <strong>{compactNum(r.cached)}</strong></span>
-                            <span>Fresh: <strong>{compactNum(r.fresh_input)}</strong></span>
+                            <span>Uncached: <strong>{compactNum(r.fresh_input)}</strong></span>
                             <span>Out: <strong>{number(r.output)}</strong></span>
                           </div>
                         </div>
@@ -890,7 +748,7 @@ function StatRow({ stats, capabilities, filter, onFilter }: { stats: Stats; capa
     const active = filter === key || (key === 'skills' && ['available_skills', 'discovered_skills', 'observed_skills'].includes(filter));
     const note = key === 'skills'
       ? (capabilities.discovered_skills > 0 || capabilities.observed_skills > 0
-          ? `${capabilities.discovered_skills} in catalog · ${capabilities.observed_skills} activated`
+          ? `${capabilities.discovered_skills} in catalog · ${capabilities.observed_skills} observed reads/invocations`
           : availableSkills > 0
             ? `${availableSkills} global/disk · catalog not logged`
             : 'No evidenced items')
@@ -944,7 +802,7 @@ function ContextCard({ card, session, branch, onJump, ancestry }: { card: Card; 
     {expanded && <div class="details">
       <dl><div><dt>Source</dt><dd>{card.source.path}{card.source.line ? ':' + card.source.line : ''}{card.reference && <><br />{card.reference}</>}</dd></div>
         <div><dt>Scope</dt><dd>{card.scope}</dd></div>
-        <div><dt>Reason</dt><dd>{['configured', 'available'].includes(card.state) ? 'Installed local capability; historical request inclusion unknown unless listed in session catalog' : card.kind === 'skill' && card.state === 'discovered' ? 'Skill descriptor injected into session <skills_instructions> catalog (considered by model; full SKILL.md body loaded only when activated)' : card.kind === 'skill' && card.state === 'observed' ? 'Observed SKILL.md read / activation during session turn' : 'Observed record in session trace'}</dd></div>
+        <div><dt>Reason</dt><dd>{['configured', 'available'].includes(card.state) ? 'Installed local capability; historical request inclusion unknown unless listed in session catalog' : card.kind === 'skill' && card.state === 'discovered' ? 'Skill descriptor recorded in session catalog; full body and request inclusion remain unknown' : card.kind === 'skill' && card.state === 'observed' ? 'Observed skill invocation or successful read-like command referencing this file; inclusion remains unknown' : card.state==='referenced' ? 'Recorded reference; execution and inclusion are unverified' : 'Observed record in session trace'}</dd></div>
         <div><dt>Model / tokenizer</dt><dd>{card.model || 'Unknown'} · {card.measurement?.tokenizer || (card.measurement?.estimated_tokens != null ? 'o200k_base offline estimate' : 'Unknown')}</dd></div>
         <div><dt>Characters / bytes</dt><dd>{number(card.measurement?.characters)} / {number(card.measurement?.bytes)}</dd></div></dl>
       {error ? <div class="muted">{error}</div> : text === undefined ? <div class="muted">Loading source…</div> : text === null ? <div class="muted">Authorized text unavailable</div> : <pre>{text}</pre>}

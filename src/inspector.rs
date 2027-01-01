@@ -555,11 +555,11 @@ pub fn open(
             if cards[index].kind == "tool_call" && cards[index].label == "exec" {
                 cards[index].label = "Code-mode exec wrapper".into();
                 cards[index].tool_references = codex_events::referenced_tools(&preview.text);
-                projector.observe_skill_reads(
+                projector.observe_skill_reference(
                     &preview.text,
                     line,
                     cards[index].timestamp.clone(),
-                    selected_encoding,
+                    false,
                 );
             }
             cards[index].measurement = preview.measurement;
@@ -867,6 +867,7 @@ impl Document {
                             card.kind == "skill"
                                 && matches!(card.state.as_str(), "observed" | "included")
                         }
+                        "skill_references" => card.kind == "skill" && card.state == "referenced",
                         "agents" => card.spawn || card.child_id.is_some(),
                         "turns" => card.group.starts_with("Turn "),
                         name => name

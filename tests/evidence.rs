@@ -613,6 +613,7 @@ fn developer_skills_catalog_and_nested_global_skills_are_discovered_and_reads_ob
     assert!(!serialized.contains("PRIVATE-SYSTEM-PROSE"));
     assert!(!serialized.contains("PRIVATE-TOOL-DESC"));
     assert!(!serialized.contains("SECRET-SKILL-BODY"));
+    assert!(!serialized.contains("description: brief"));
 }
 
 #[test]
@@ -645,6 +646,7 @@ fn spend_spikes_request_steps_and_offline_estimates_reconcile() {
     assert_eq!(page.spend.peak_input, Some(15400));
     assert!(page.estimated_text_tokens.unwrap_or(0) > 0);
     assert_eq!(page.turn_summaries[0].steps.len(), 2);
+    assert_eq!(page.turn_summaries[0].steps[0].request.window_delta, None);
     assert_eq!(
         page.turn_summaries[0].steps[1].request.carried_input,
         Some(12000)

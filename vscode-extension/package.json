@@ -2,7 +2,7 @@
   "name": "context-unfold",
   "displayName": "Context Unfold",
   "description": "Inspect agent context, step by step, inside VS Code.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "publisher": "iyalbulabs",
   "license": "MIT",
   "repository": {

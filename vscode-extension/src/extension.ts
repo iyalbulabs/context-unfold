@@ -67,11 +67,14 @@ class SessionTree implements vscode.TreeDataProvider<Node> {
       const subagents = all.filter(session => session.origin === 'subagent').length;
       const reviews = all.filter(session => session.origin === 'guardian_review').length;
       const primary = all.length - subagents - reviews;
+      const users = all.filter(session => session.origin === 'user').length;
+      const other = primary-users;
       if (subagents || reviews) {
         if (this.hideBackground) {
-          item.description = `${primary} user (${subagents + reviews} hidden)`;
+          item.description = `${primary} top-level (${subagents + reviews} hidden)`;
         } else {
-          const parts = [`${primary} user`];
+          const parts = [`${users} user`];
+          if(other) parts.push(`${other} other`);
           if (subagents) parts.push(`${subagents} subagent`);
           if (reviews) parts.push(`${reviews} review`);
           item.description = parts.join(' · ');
@@ -179,7 +182,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
     });
     const nonce = randomBytes(24).toString('base64');
-    const csp = "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src " + created.webview.cspSource + "; img-src " + created.webview.cspSource + "; connect-src 'none'";
+    const csp = "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src " + created.webview.cspSource + " 'unsafe-inline'; img-src " + created.webview.cspSource + "; connect-src 'none'";
     created.webview.html = html.replace('<head>', '<head><meta http-equiv="Content-Security-Policy" content="' + csp + '">')
       .replace(/(src|href)="\.\/([^"]+)"/g, (_, attr: string, relative: string) =>
         attr + '="' + created.webview.asWebviewUri(vscode.Uri.joinPath(root, ...relative.split('/'))) + '"')
