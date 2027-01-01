@@ -1,9 +1,12 @@
 //! Read-only, deterministic context evidence. No model or network calls.
 
 use serde::{Deserialize, Serialize};
+
+pub mod baseline;
+pub mod server;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, BufRead, BufReader, Read},
     path::Path,
 };
@@ -15,15 +18,23 @@ const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Instruction,
+    Skill,
+    ToolDefinition,
+    Memory,
+    File,
     ToolCall,
     ToolResult,
+    Message,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Configured,
+    Discovered,
     ObservedAction,
+    Included,
+    Unknown,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -43,6 +54,7 @@ pub struct Measurement {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
+    pub label: String,
     pub kind: Kind,
     pub state: State,
     pub source: Source,
@@ -50,6 +62,9 @@ pub struct Item {
     pub timestamp: Option<String>,
     pub content_hash: Option<String>,
     pub measurement: Option<Measurement>,
+    pub model: Option<String>,
+    #[serde(skip)]
+    record_hash: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -67,6 +82,7 @@ pub struct Turn {
     pub source: Source,
     pub item_ids: Vec<String>,
     pub coverage: &'static str,
+    pub usage_ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
@@ -75,6 +91,22 @@ pub struct Evidence {
     pub relationships: Vec<Relationship>,
     pub turns: Vec<Turn>,
     pub diagnostics: Vec<Diagnostic>,
+    pub usage: Vec<UsageObservation>,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    pub session_cwd: Option<String>,
+}
+
+/// A reported usage event. Rollouts do not establish a full request envelope.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct UsageObservation {
+    pub id: String,
+    pub source: Source,
+    pub timestamp: Option<String>,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    pub coverage: &'static str,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -94,80 +126,38 @@ fn hash(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-fn measurement(text: &str) -> Measurement {
+pub fn measure_text(text: &str, encoding: Option<&str>) -> Measurement {
+    let tokenizer = match encoding {
+        Some("cl100k_base") => Some(tiktoken_rs::cl100k_base_singleton()),
+        Some("o200k_base") => Some(tiktoken_rs::o200k_base_singleton()),
+        _ => None,
+    };
     Measurement {
         characters: text.chars().count(),
         bytes: text.len(),
-        tokens: None,
-        tokenizer: None,
+        tokens: tokenizer.map(|bpe| bpe.encode_ordinary(text).len() as u64),
+        tokenizer: tokenizer
+            .map(|_| format!("{} · tiktoken-rs 0.7.0", encoding.unwrap_or_default())),
     }
 }
 
-/// Inspect only the explicitly selected workspace root. Prefer AGENTS.override.md
+/// Inspect the selected workspace instruction chain. Prefer AGENTS.override.md
 /// when it exists. Never follow instruction symlinks outside the workspace.
 pub fn workspace_baseline(workspace: &Path) -> io::Result<Evidence> {
-    let workspace = workspace.canonicalize()?;
-    if !workspace.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a workspace directory",
-        ));
-    }
-    let mut evidence = Evidence::default();
-    for name in ["AGENTS.override.md", "AGENTS.md"] {
-        let path = workspace.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-            evidence.diagnostics.push(Diagnostic {
-                source: source(&path, None),
-                message: "instruction is not a regular file or exceeds the size limit",
-            });
-            break;
-        }
-        let mut text = String::new();
-        File::open(&path)?
-            .take(MAX_FILE_BYTES + 1)
-            .read_to_string(&mut text)?;
-        if text.len() as u64 > MAX_FILE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "instruction exceeds size limit",
-            ));
-        }
-        if text.trim().is_empty() {
-            continue;
-        }
-        evidence.items.push(Item {
-            id: format!("baseline:{name}"),
-            kind: Kind::Instruction,
-            state: State::Configured,
-            source: source(&path, None),
-            scope: workspace.to_string_lossy().into_owned(),
-            timestamp: None,
-            content_hash: Some(hash(&text)),
-            measurement: Some(measurement(&text)),
-        });
-        break;
-    }
-    Ok(evidence)
+    baseline::discover(workspace, None, None)
 }
 
-/// Parse an explicitly chosen Codex JSONL file. Tool arguments, result bodies,
-/// user messages and reasoning are never returned or used for measurements.
+/// Parse metadata from an explicitly chosen Codex JSONL file. Tool bodies
+/// are accessed only through an explicit preview. Reasoning is always ignored.
 /// A turn is an observed grouping, not a reconstructed model request.
 pub fn codex_session(path: &Path) -> io::Result<Evidence> {
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
+    if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a session file",
         ));
     }
-    parse_codex(BufReader::new(file), path)
+    parse_codex(BufReader::new(File::open(path)?), path)
 }
 
 #[derive(Deserialize)]
@@ -183,6 +173,23 @@ struct RecordPayload {
     #[serde(rename = "type")]
     kind: Option<String>,
     call_id: Option<String>,
+    name: Option<String>,
+    role: Option<String>,
+    id: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    info: Option<UsageInfo>,
+}
+
+#[derive(Deserialize)]
+struct UsageInfo {
+    last_token_usage: Option<ReportedUsage>,
+}
+
+#[derive(Deserialize)]
+struct ReportedUsage {
+    input_tokens: u64,
+    cached_input_tokens: Option<u64>,
 }
 
 pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence> {
@@ -191,6 +198,7 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
     let mut evidence = Evidence::default();
     let mut calls = HashMap::<String, Option<String>>::new();
     let mut current_turn = None;
+    let mut model = None;
     let mut line = 0;
     loop {
         let mut bytes = Vec::new();
@@ -228,17 +236,86 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
             .as_ref()
             .and_then(|payload| payload.kind.as_deref());
         match (record_type, payload_type) {
-            (Some("event_msg"), Some("task_started")) => {
+            (Some("event_msg"), Some("task_started" | "turn_started")) => {
+                model = None;
                 current_turn = Some(evidence.turns.len());
                 evidence.turns.push(Turn {
                     id: format!("turn:{line}"),
                     source: source(path, Some(line)),
                     item_ids: Vec::new(),
                     coverage: "partial",
+                    usage_ids: Vec::new(),
                 });
             }
-            (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
+            (Some("event_msg"), Some("task_complete" | "turn_completed" | "turn_aborted")) => {
                 current_turn = None;
+            }
+            (Some("session_meta"), _) => {
+                if let Some(payload) = record.payload {
+                    evidence.session_id = payload.id;
+                    evidence.session_cwd = payload.cwd;
+                }
+            }
+            (Some("response_item"), Some("message")) => {
+                let role = record
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.role.as_deref());
+                if let Some(role @ ("user" | "assistant")) = role {
+                    let id = format!("item:{line}");
+                    if let Some(turn) = current_turn {
+                        evidence.turns[turn].item_ids.push(id.clone());
+                    }
+                    evidence.items.push(Item {
+                        id,
+                        label: if role == "user" {
+                            "User message".into()
+                        } else {
+                            "Assistant message".into()
+                        },
+                        kind: Kind::Message,
+                        state: State::ObservedAction,
+                        source: source(path, Some(line)),
+                        scope: path.to_string_lossy().into_owned(),
+                        timestamp: record.timestamp,
+                        content_hash: None,
+                        measurement: None,
+                        model: model.clone(),
+                        record_hash: Some(format!("{:x}", Sha256::digest(&bytes))),
+                    });
+                }
+            }
+            (Some("turn_context"), _) => {
+                model = record
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.model.clone());
+                if model.is_some() {
+                    evidence.model = model.clone();
+                }
+            }
+            (Some("event_msg"), Some("token_count")) => {
+                if let Some(usage) = record
+                    .payload
+                    .and_then(|payload| payload.info)
+                    .and_then(|info| info.last_token_usage)
+                {
+                    let id = format!("usage:{line}");
+                    if let Some(turn) = current_turn {
+                        evidence.turns[turn].usage_ids.push(id.clone());
+                    }
+                    evidence.usage.push(UsageObservation {
+                        id,
+                        source: source(path, Some(line)),
+                        timestamp: record.timestamp,
+                        model: model.clone(),
+                        input_tokens: usage.input_tokens,
+                        cached_input_tokens: usage
+                            .cached_input_tokens
+                            .filter(|cached| *cached <= usage.input_tokens),
+                        coverage: "partial",
+                    });
+                }
             }
             (
                 Some("response_item"),
@@ -277,6 +354,15 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                 }
                 evidence.items.push(Item {
                     id,
+                    label: if is_call {
+                        record
+                            .payload
+                            .as_ref()
+                            .and_then(|payload| payload.name.clone())
+                            .unwrap_or_else(|| "Tool call".into())
+                    } else {
+                        "Tool result".into()
+                    },
                     kind: if is_call {
                         Kind::ToolCall
                     } else {
@@ -288,9 +374,11 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
                     timestamp: record.timestamp,
                     content_hash: None,
                     measurement: None,
+                    model: model.clone(),
+                    record_hash: Some(format!("{:x}", Sha256::digest(&bytes))),
                 });
             }
-            (Some("session_meta" | "turn_context" | "event_msg" | "response_item"), _) => {}
+            (Some("event_msg" | "response_item"), _) => {}
             _ => evidence.diagnostics.push(Diagnostic {
                 source: source(path, Some(line)),
                 message: "unsupported record type",
@@ -298,4 +386,93 @@ pub fn parse_codex(mut reader: impl BufRead, path: &Path) -> io::Result<Evidence
         }
     }
     Ok(evidence)
+}
+
+#[derive(Debug, Serialize)]
+pub struct TextPreview {
+    pub text: String,
+    pub redacted: bool,
+    /// Absent when redaction prevents exact original-text accounting.
+    pub measurement: Option<Measurement>,
+}
+
+#[derive(Deserialize)]
+struct ToolTextRecord {
+    payload: ToolTextPayload,
+}
+
+#[derive(Deserialize)]
+struct ToolTextPayload {
+    arguments: Option<String>,
+    input: Option<String>,
+    output: Option<String>,
+    content: Option<Vec<MessageContent>>,
+}
+
+#[derive(Deserialize)]
+struct MessageContent {
+    #[serde(rename = "type")]
+    kind: String,
+    text: Option<String>,
+}
+
+/// Read only the explicitly selected action's text. Opaque structured output
+/// and changed records are unavailable. Hidden reasoning is never selected.
+pub fn tool_preview(item: &Item, encoding: Option<&str>) -> io::Result<Option<TextPreview>> {
+    if !matches!(item.kind, Kind::ToolCall | Kind::ToolResult | Kind::Message) {
+        return Ok(None);
+    }
+    let (Some(line), Some(expected_hash)) = (item.source.line, item.record_hash.as_deref()) else {
+        return Ok(None);
+    };
+    let path = Path::new(&item.source.path);
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut reader = BufReader::new(File::open(path)?);
+    for _ in 1..line {
+        if reader.skip_until(b'\n')? == 0 {
+            return Ok(None);
+        }
+    }
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_RECORD_BYTES + 1) as u64)
+        .read_until(b'\n', &mut bytes)?;
+    if bytes.len() > MAX_RECORD_BYTES || format!("{:x}", Sha256::digest(&bytes)) != expected_hash {
+        return Ok(None);
+    }
+    let Ok(record) = serde_json::from_slice::<ToolTextRecord>(&bytes) else {
+        return Ok(None);
+    };
+    let text = if item.kind == Kind::ToolCall {
+        record.payload.arguments.or(record.payload.input)
+    } else if item.kind == Kind::ToolResult {
+        record.payload.output
+    } else {
+        // Only a single explicit text part has an unambiguous exact text count.
+        // Multimodal or multipart messages remain opaque.
+        record.payload.content.and_then(|mut parts| {
+            if parts.len() != 1 {
+                return None;
+            }
+            let part = parts.pop()?;
+            if matches!(part.kind.as_str(), "input_text" | "output_text" | "text") {
+                part.text
+            } else {
+                None
+            }
+        })
+    };
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let (visible, redacted) = baseline::redact(&text);
+    let encoding =
+        encoding.or_else(|| item.model.as_deref().and_then(baseline::encoding_for_model));
+    Ok(Some(TextPreview {
+        text: visible,
+        redacted,
+        measurement: (!redacted).then(|| measure_text(&text, encoding)),
+    }))
 }

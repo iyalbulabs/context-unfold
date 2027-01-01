@@ -1,0 +1,13 @@
+{"type":"session_meta","payload":{"id":"synthetic-demo"}}
+{"timestamp":"2027-01-01T00:00:00Z","type":"event_msg","payload":{"type":"task_started"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}
+{"timestamp":"2027-01-01T00:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"a","name":"read_example","arguments":"{\"path\":\"README.md\"}"}}
+{"timestamp":"2027-01-01T00:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"hello world"}}
+{"timestamp":"2027-01-01T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1240,"cached_input_tokens":320}}}}
+{"timestamp":"2027-01-01T00:00:04Z","type":"event_msg","payload":{"type":"task_complete"}}
+{"timestamp":"2027-01-01T00:00:05Z","type":"event_msg","payload":{"type":"task_started"}}
+{"type":"turn_context","payload":{"model":"gpt-5"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"b","name":"example_tool","input":"fn main() { println!(\"café 🦀\"); }"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"b","output":"synthetic output"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1367,"cached_input_tokens":1024}}}}
+{"type":"event_msg","payload":{"type":"task_complete"}}

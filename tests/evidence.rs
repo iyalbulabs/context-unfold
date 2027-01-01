@@ -48,3 +48,204 @@ fn session_links_only_matching_calls_and_omits_private_content() {
             .contains("synthetic-private")
     );
 }
+
+#[test]
+fn offline_tokenizer_and_unknown_encoding() {
+    use context_unfold::measure_text;
+    assert_eq!(
+        measure_text("hello world", Some("o200k_base")).tokens,
+        Some(2)
+    );
+    assert_eq!(
+        measure_text("hello world", Some("cl100k_base")).tokens,
+        Some(2)
+    );
+    let code = measure_text("fn main() { println!(\"café 🦀\"); }", Some("o200k_base"));
+    assert!(code.tokens.unwrap() > 0);
+    assert!(code.bytes > code.characters);
+    assert!(code.tokenizer.unwrap().contains("0.7.0"));
+    assert_eq!(measure_text("anything", Some("unknown")).tokens, None);
+}
+
+#[test]
+fn configured_scope_chain_and_safe_preview() {
+    use context_unfold::baseline::{discover, instruction_preview};
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("child");
+    fs::create_dir(root.path().join(".git")).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir_all(workspace.join(".agents/skills/example")).unwrap();
+    fs::write(
+        workspace.join(".agents/skills/example/SKILL.md"),
+        "---\nname: example\n---\nbody",
+    )
+    .unwrap();
+    fs::write(root.path().join("AGENTS.md"), "hello world").unwrap();
+    fs::write(
+        workspace.join("AGENTS.md"),
+        "Use Rust.\npassword=synthetic-secret\n",
+    )
+    .unwrap();
+    fs::write(home.path().join("AGENTS.md"), "Global instruction").unwrap();
+    fs::write(home.path().join("config.toml"), "model = 'gpt-5'\n[mcp_servers.example]\ncommand = 'synthetic-command'\n[mcp_servers.disabled]\nenabled = false").unwrap();
+    let evidence = discover(&workspace, Some(home.path()), None).unwrap();
+    assert_eq!(evidence.items.len(), 5);
+    assert_eq!(evidence.model.as_deref(), Some("gpt-5"));
+    let instructions: Vec<_> = evidence
+        .items
+        .iter()
+        .filter(|item| item.kind == Kind::Instruction)
+        .collect();
+    assert_eq!(instructions.len(), 3);
+    assert_eq!(
+        instructions[1].measurement.as_ref().unwrap().tokens,
+        Some(2)
+    );
+    assert_eq!(
+        instruction_preview(instructions[2]).unwrap().as_deref(),
+        Some("Use Rust.\n[redacted]\n")
+    );
+    let serialized = serde_json::to_string(&evidence).unwrap();
+    assert!(!serialized.contains("synthetic-command"));
+    assert!(!serialized.contains("synthetic-secret"));
+    assert!(!serialized.contains("disabled"));
+    fs::write(workspace.join("AGENTS.md"), "changed").unwrap();
+    assert!(instruction_preview(instructions[2]).unwrap().is_none());
+}
+
+#[test]
+fn usage_is_reported_per_event_and_cache_is_a_subset() {
+    let fixture = include_str!("fixtures/demo-session.jsonl");
+    let evidence = parse_codex(Cursor::new(fixture), Path::new("demo.jsonl")).unwrap();
+    assert_eq!(evidence.turns.len(), 2);
+    assert_eq!(evidence.usage.len(), 2);
+    assert_eq!(evidence.usage[0].input_tokens, 1240);
+    assert_eq!(evidence.usage[0].cached_input_tokens, Some(320));
+    assert_eq!(evidence.usage[0].model.as_deref(), Some("gpt-5"));
+    assert_eq!(
+        evidence.turns[0].usage_ids,
+        vec![evidence.usage[0].id.clone()]
+    );
+    assert_eq!(evidence.items.len(), 4);
+    assert_eq!(evidence.relationships.len(), 2);
+    assert!(
+        evidence
+            .items
+            .iter()
+            .all(|item| item.state == State::ObservedAction)
+    );
+}
+
+#[test]
+fn explicit_tool_preview_counts_text_but_rejects_changed_or_sensitive_records() {
+    use context_unfold::{codex_session, tool_preview};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let fixture = include_str!("fixtures/demo-session.jsonl");
+    fs::write(&path, fixture).unwrap();
+    let capture = codex_session(&path).unwrap();
+    let preview = tool_preview(&capture.items[1], None).unwrap().unwrap();
+    assert_eq!(preview.text, "hello world");
+    assert_eq!(preview.measurement.unwrap().tokens, Some(2));
+    fs::write(
+        &path,
+        fixture.replace("hello world", "password=synthetic-secret"),
+    )
+    .unwrap();
+    assert!(tool_preview(&capture.items[1], None).unwrap().is_none());
+    let capture = codex_session(&path).unwrap();
+    let preview = tool_preview(&capture.items[1], None).unwrap().unwrap();
+    assert_eq!(preview.text, "[redacted]");
+    assert!(preview.redacted);
+    assert!(preview.measurement.is_none());
+}
+
+#[test]
+fn malformed_large_and_unmatched_records_remain_partial() {
+    let oversized = "x".repeat(4 * 1024 * 1024 + 10);
+    let input = format!(
+        "{oversized}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"missing\"}}}}\n"
+    );
+    let evidence = parse_codex(Cursor::new(input), Path::new("partial.jsonl")).unwrap();
+    assert_eq!(evidence.diagnostics.len(), 1);
+    assert_eq!(evidence.items[0].source.line, Some(2));
+    assert!(evidence.relationships.is_empty());
+    assert!(evidence.turns.is_empty());
+}
+
+#[test]
+fn direct_file_references_and_skill_frontmatter_have_scoped_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".agents/skills/example")).unwrap();
+    fs::write(
+        dir.path().join(".agents/skills/example/SKILL.md"),
+        "---\nname: example\ndescription: hello\n---\nBODY-NEVER-ACCOUNTED",
+    )
+    .unwrap();
+    fs::write(dir.path().join("guide.md"), "file contents are not read").unwrap();
+    fs::write(
+        dir.path().join("AGENTS.md"),
+        "Read [guide](guide.md).\nIgnore [outside](../private.md).",
+    )
+    .unwrap();
+    let evidence =
+        context_unfold::baseline::discover(dir.path(), None, Some("o200k_base")).unwrap();
+    assert_eq!(evidence.relationships.len(), 1);
+    assert_eq!(evidence.relationships[0].relation, "references");
+    assert_eq!(evidence.relationships[0].evidence.line, Some(1));
+    let file = evidence
+        .items
+        .iter()
+        .find(|item| item.kind == Kind::File)
+        .unwrap();
+    assert!(file.measurement.is_none());
+    let skill = evidence
+        .items
+        .iter()
+        .find(|item| item.kind == Kind::Skill)
+        .unwrap();
+    assert_eq!(
+        skill.measurement.as_ref().unwrap().characters,
+        "---\nname: example\ndescription: hello\n---\n"
+            .chars()
+            .count()
+    );
+    let preview = context_unfold::baseline::instruction_preview(skill)
+        .unwrap()
+        .unwrap();
+    assert!(!preview.contains("BODY-NEVER-ACCOUNTED"));
+}
+
+#[test]
+fn visible_messages_are_observed_and_provider_or_reasoning_content_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("messages.jsonl");
+    fs::write(&path, concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"fixture\",\"cwd\":\"/synthetic\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_started\"}}\n",
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"private-provider-instruction\"}]}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello world\"}]}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"summary\":\"hidden\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_completed\"}}\n"
+    )).unwrap();
+    let evidence = context_unfold::codex_session(&path).unwrap();
+    assert_eq!(evidence.session_id.as_deref(), Some("fixture"));
+    assert_eq!(evidence.session_cwd.as_deref(), Some("/synthetic"));
+    assert_eq!(evidence.items.len(), 1);
+    assert_eq!(evidence.items[0].kind, Kind::Message);
+    assert_eq!(evidence.items[0].state, State::ObservedAction);
+    assert_eq!(
+        context_unfold::tool_preview(&evidence.items[0], None)
+            .unwrap()
+            .unwrap()
+            .measurement
+            .unwrap()
+            .tokens,
+        Some(2)
+    );
+    let serialized = serde_json::to_string(&evidence).unwrap();
+    assert!(!serialized.contains("private-provider-instruction"));
+    assert!(!serialized.contains("hidden"));
+}

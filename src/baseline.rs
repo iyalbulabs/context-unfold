@@ -1,0 +1,468 @@
+//! Current configuration discovery, scoped to explicitly selected directories.
+use crate::{
+    Diagnostic, Evidence, Item, Kind, MAX_FILE_BYTES, Relationship, State, hash, measure_text,
+    source,
+};
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
+
+fn read_regular(path: &Path) -> io::Result<Option<String>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a bounded regular file",
+        ));
+    }
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds limit",
+        ));
+    }
+    Ok(Some(text))
+}
+
+fn report(evidence: &mut Evidence, path: &Path, message: &'static str) {
+    evidence.diagnostics.push(Diagnostic {
+        source: source(path, None),
+        message,
+    });
+}
+
+fn configured_item(
+    evidence: &mut Evidence,
+    path: &Path,
+    scope: &Path,
+    label: String,
+    kind: Kind,
+    text: Option<&str>,
+    encoding: Option<&str>,
+) {
+    let id = format!("baseline:{}", evidence.items.len());
+    evidence.items.push(Item {
+        id,
+        label,
+        kind,
+        state: State::Configured,
+        source: source(path, None),
+        scope: scope.to_string_lossy().into_owned(),
+        timestamp: None,
+        content_hash: text.map(hash),
+        measurement: text.map(|text| measure_text(text, encoding)),
+        model: evidence.model.clone(),
+        record_hash: None,
+    });
+}
+
+/// Only known encoding mappings are accepted. Unknown models stay unknown.
+pub fn encoding_for_model(model: &str) -> Option<&'static str> {
+    use tiktoken_rs::tokenizer::{Tokenizer, get_tokenizer};
+    // The upstream tiktoken model mapping includes this family.
+    if model.starts_with("gpt-5") {
+        return Some("o200k_base");
+    }
+    match get_tokenizer(model) {
+        Some(Tokenizer::Cl100kBase) => Some("cl100k_base"),
+        Some(Tokenizer::O200kBase) => Some("o200k_base"),
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Config {
+    model: Option<String>,
+    project_doc_fallback_filenames: Option<Vec<String>>,
+    #[serde(default)]
+    mcp_servers: std::collections::BTreeMap<String, ServerConfig>,
+    memories: Option<MemoryConfig>,
+}
+
+#[derive(serde::Deserialize)]
+struct ServerConfig {
+    enabled: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct MemoryConfig {
+    use_memories: Option<bool>,
+}
+
+fn config(path: &Path, evidence: &mut Evidence) -> Option<Config> {
+    match read_regular(path) {
+        Ok(Some(text)) => match toml::from_str(&text) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                report(evidence, path, "invalid configuration TOML");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(_) => {
+            report(evidence, path, "configuration unavailable");
+            None
+        }
+    }
+}
+
+fn instructions(dir: &Path, names: &[String], evidence: &mut Evidence, encoding: Option<&str>) {
+    for name in names {
+        let path = dir.join(name);
+        match read_regular(&path) {
+            Ok(Some(text)) if !text.trim().is_empty() => {
+                configured_item(
+                    evidence,
+                    &path,
+                    dir,
+                    name.clone(),
+                    Kind::Instruction,
+                    Some(&text),
+                    encoding,
+                );
+                references(evidence, &path, dir, &text);
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                report(
+                    evidence,
+                    &path,
+                    "instruction is not a regular readable file or exceeds the size limit",
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Exact relative Markdown links are direct reference evidence. Do not open
+/// referred files, follow symlinks, or infer that the agent read them.
+fn references(evidence: &mut Evidence, instruction: &Path, scope: &Path, text: &str) {
+    let Some(parent_id) = evidence.items.last().map(|item| item.id.clone()) else {
+        return;
+    };
+    for (index, line) in text.lines().enumerate() {
+        for (offset, _) in line.match_indices("](") {
+            let Some((target, _)) = line[offset + 2..].split_once(')') else {
+                continue;
+            };
+            let target = target.split('#').next().unwrap_or_default();
+            if target.is_empty() || target.chars().any(char::is_whitespace) || target.contains(':')
+            {
+                continue;
+            }
+            let relative = Path::new(target);
+            if relative.components().any(|part| {
+                !matches!(
+                    part,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }) {
+                continue;
+            }
+            let path = scope.join(relative);
+            let mut current = scope.to_path_buf();
+            let mut accessible = true;
+            for component in relative.components() {
+                current.push(component);
+                if !fs::symlink_metadata(&current).is_ok_and(|meta| !meta.file_type().is_symlink())
+                {
+                    accessible = false;
+                    break;
+                }
+            }
+            if !accessible || !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let target_id =
+                if let Some(existing) = evidence.items.iter().find(|item| {
+                    item.kind == Kind::File && item.source.path == path.to_string_lossy()
+                }) {
+                    existing.id.clone()
+                } else {
+                    configured_item(
+                        evidence,
+                        &path,
+                        scope,
+                        target.to_owned(),
+                        Kind::File,
+                        None,
+                        None,
+                    );
+                    evidence
+                        .items
+                        .last()
+                        .expect("newly inserted file")
+                        .id
+                        .clone()
+                };
+            evidence.relationships.push(Relationship {
+                source_id: parent_id.clone(),
+                target_id,
+                relation: "references",
+                evidence: source(instruction, Some(index + 1)),
+                certainty: "observed",
+            });
+        }
+    }
+}
+
+fn real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+fn skills(root: &Path, evidence: &mut Evidence, encoding: Option<&str>) {
+    if !real_dir(root) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        report(evidence, root, "skill directory unavailable");
+        return;
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for dir in paths {
+        if !real_dir(&dir) {
+            continue;
+        }
+        let path = dir.join("SKILL.md");
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let name = dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let header = skill_header(&path).ok().flatten();
+            // Only source frontmatter is measured; rendered prompt descriptors
+            // and full skill content remain unavailable.
+            configured_item(
+                evidence,
+                &path,
+                root,
+                name,
+                Kind::Skill,
+                header.as_deref(),
+                encoding,
+            );
+        }
+    }
+}
+
+fn skill_header(path: &Path) -> io::Result<Option<String>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut reader = BufReader::new(fs::File::open(path)?.take(64 * 1024));
+    let mut header = String::new();
+    reader.read_line(&mut header)?;
+    if header.trim() != "---" {
+        return Ok(None);
+    }
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        header.push_str(&line);
+        if line.trim() == "---" {
+            return Ok(Some(header));
+        }
+    }
+}
+
+fn workspace_chain(workspace: &Path) -> Vec<PathBuf> {
+    let root = workspace
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(workspace);
+    let mut chain: Vec<_> = workspace
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .map(Path::to_path_buf)
+        .collect();
+    chain.push(root.to_path_buf());
+    chain.reverse();
+    chain
+}
+
+/// Inspect the selected working directory, its Git-root instruction chain, and
+/// optionally the explicitly authorized Codex home. No credential files are opened.
+pub fn discover(
+    workspace: &Path,
+    codex_home: Option<&Path>,
+    encoding: Option<&str>,
+) -> io::Result<Evidence> {
+    let workspace = workspace.canonicalize()?;
+    if !workspace.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a workspace directory",
+        ));
+    }
+    let mut evidence = Evidence::default();
+    let home = codex_home.map(Path::canonicalize).transpose()?;
+    let chain = workspace_chain(&workspace);
+    let mut configs = Vec::new();
+    if let Some(home) = &home {
+        configs.push(home.join("config.toml"));
+    }
+    for dir in &chain {
+        if real_dir(&dir.join(".codex")) {
+            configs.push(dir.join(".codex/config.toml"));
+        }
+    }
+    let mut fallback = Vec::new();
+    for path in configs {
+        if let Some(value) = config(&path, &mut evidence) {
+            if let Some(model) = value.model {
+                evidence.model = Some(model);
+            }
+            if let Some(names) = value.project_doc_fallback_filenames {
+                fallback = names
+                    .into_iter()
+                    .filter(|name| {
+                        Path::new(name).components().count() == 1
+                            && !name.starts_with('.')
+                            && name.ends_with(".md")
+                    })
+                    .collect();
+            }
+            for (name, settings) in value.mcp_servers {
+                if settings.enabled == Some(false) {
+                    continue;
+                }
+                configured_item(
+                    &mut evidence,
+                    &path,
+                    path.parent().unwrap_or(&workspace),
+                    format!("MCP server: {name}"),
+                    Kind::ToolDefinition,
+                    None,
+                    None,
+                );
+            }
+            if value.memories.and_then(|memories| memories.use_memories) == Some(true) {
+                configured_item(
+                    &mut evidence,
+                    &path,
+                    path.parent().unwrap_or(&workspace),
+                    "Local memory enabled in configuration".into(),
+                    Kind::Memory,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+    let selected = encoding.or_else(|| evidence.model.as_deref().and_then(encoding_for_model));
+    let mut names = vec!["AGENTS.override.md".to_owned(), "AGENTS.md".to_owned()];
+    if let Some(home) = &home {
+        instructions(home, &names, &mut evidence, selected);
+        skills(&home.join("skills"), &mut evidence, selected);
+    }
+    names.extend(fallback);
+    for dir in chain {
+        instructions(&dir, &names, &mut evidence, selected);
+        if real_dir(&dir.join(".agents")) {
+            skills(&dir.join(".agents/skills"), &mut evidence, selected);
+        }
+        if real_dir(&dir.join(".codex")) {
+            skills(&dir.join(".codex/skills"), &mut evidence, selected);
+        }
+    }
+    Ok(evidence)
+}
+
+/// Explicit preview for a previously measured instruction. Refuse a changed
+/// file, and omit potentially sensitive lines before returning visible text.
+pub fn instruction_preview(item: &Item) -> io::Result<Option<String>> {
+    let path = Path::new(&item.source.path);
+    let text = match item.kind {
+        Kind::Instruction => read_regular(path)?,
+        Kind::Skill => skill_header(path)?,
+        _ => return Ok(None),
+    };
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    if item.content_hash.as_deref() != Some(hash(&text).as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(redact(&text).0))
+}
+
+/// Conservative line-based redaction. No claim of exhaustive secret detection.
+pub(crate) fn redact(text: &str) -> (String, bool) {
+    let mut private_block = false;
+    let mut changed = false;
+    let mut output = String::new();
+    for line in text.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("-----begin") && lower.contains("private key") {
+            private_block = true;
+        }
+        let sensitive = private_block
+            || [
+                "secret",
+                "password",
+                "credential",
+                "api_key",
+                "api-key",
+                "apikey",
+                "bearer ",
+                "token",
+                "sk-",
+                "ghp_",
+                "github_pat_",
+                "akia",
+                "authorization",
+                "://",
+                "private key",
+                "access_key",
+                "access-key",
+                "passwd",
+                "ssh-rsa",
+                "session_cookie",
+                "cookie:",
+                "set-cookie",
+                "x-api-key",
+                "eyj",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+            || line
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+                .any(|word| {
+                    word.len() >= 32
+                        && word.chars().any(|ch| ch.is_ascii_digit())
+                        && word.chars().any(|ch| ch.is_ascii_alphabetic())
+                });
+        if lower.contains("-----end") && lower.contains("private key") {
+            private_block = false;
+        }
+        if sensitive {
+            changed = true;
+            output.push_str("[redacted]");
+            if line.ends_with('\n') {
+                output.push('\n');
+            }
+        } else {
+            output.push_str(line);
+        }
+    }
+    (output, changed)
+}
